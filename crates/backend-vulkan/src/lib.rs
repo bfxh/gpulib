@@ -29,7 +29,8 @@ struct Pipeline {
     pipeline: vk::Pipeline,
     layout: vk::PipelineLayout,
     set_layout: vk::DescriptorSetLayout,
-    bindings: u32,
+    /// 每个 binding 的类型（按 binding 序号），dispatch 时据此选 descriptor 类型。
+    bindings: Vec<BindingKind>,
 }
 
 /// host-visible 中转缓冲区（按需增长，复用）。
@@ -43,7 +44,7 @@ struct Inner {
     buffers: HashMap<u64, GpuBuffer>,
     pipelines: HashMap<u64, Pipeline>,
     /// 按 binding 数量缓存 descriptor set layout。
-    layouts: HashMap<u32, vk::DescriptorSetLayout>,
+    layouts: HashMap<Vec<BindingKind>, vk::DescriptorSetLayout>,
     desc_pool: vk::DescriptorPool,
     cmd_pool: vk::CommandPool,
     cmd_buf: vk::CommandBuffer,
@@ -140,10 +141,16 @@ impl VulkanDevice {
     }
 
     fn make_inner(device: &ash::Device) -> Result<Inner> {
-        let sizes = [vk::DescriptorPoolSize {
-            ty: vk::DescriptorType::STORAGE_BUFFER,
-            descriptor_count: 1024,
-        }];
+        let sizes = [
+            vk::DescriptorPoolSize {
+                ty: vk::DescriptorType::STORAGE_BUFFER,
+                descriptor_count: 4096,
+            },
+            vk::DescriptorPoolSize {
+                ty: vk::DescriptorType::UNIFORM_BUFFER,
+                descriptor_count: 256,
+            },
+        ];
         let pool_info = vk::DescriptorPoolCreateInfo::default()
             .pool_sizes(&sizes)
             .max_sets(256)
@@ -351,12 +358,21 @@ impl VulkanDevice {
         Ok(())
     }
 
-    fn descriptor_set_layout(&self, device: &ash::Device, bindings: u32) -> Result<vk::DescriptorSetLayout> {
-        let entries: Vec<vk::DescriptorSetLayoutBinding> = (0..bindings)
-            .map(|i| {
+    fn descriptor_set_layout(
+        &self,
+        device: &ash::Device,
+        bindings: &[BindingKind],
+    ) -> Result<vk::DescriptorSetLayout> {
+        let entries: Vec<vk::DescriptorSetLayoutBinding> = bindings
+            .iter()
+            .enumerate()
+            .map(|(i, kind)| {
                 vk::DescriptorSetLayoutBinding::default()
-                    .binding(i)
-                    .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
+                    .binding(i as u32)
+                    .descriptor_type(match kind {
+                        BindingKind::Storage => vk::DescriptorType::STORAGE_BUFFER,
+                        BindingKind::Uniform => vk::DescriptorType::UNIFORM_BUFFER,
+                    })
                     .descriptor_count(1)
                     .stage_flags(vk::ShaderStageFlags::COMPUTE)
             })
@@ -379,6 +395,7 @@ impl Device for VulkanDevice {
             .size(len as u64)
             .usage(
                 vk::BufferUsageFlags::STORAGE_BUFFER
+                    | vk::BufferUsageFlags::UNIFORM_BUFFER
                     | vk::BufferUsageFlags::TRANSFER_SRC
                     | vk::BufferUsageFlags::TRANSFER_DST,
             )
@@ -592,17 +609,14 @@ impl Device for VulkanDevice {
                 ))
             }
         };
-        let bindings = kernel.bindings.len() as u32;
-        if kernel.bindings.iter().any(|b| *b != BindingKind::Storage) {
-            return Err(Error::Unimplemented("P0 只支持 Storage binding"));
-        }
+        let bindings = kernel.bindings.clone();
 
         let mut inner = self.inner.lock().expect("锁被污染");
         let set_layout = match inner.layouts.get(&bindings) {
             Some(layout) => *layout,
             None => {
-                let layout = self.descriptor_set_layout(&self.device, bindings)?;
-                inner.layouts.insert(bindings, layout);
+                let layout = self.descriptor_set_layout(&self.device, &bindings)?;
+                inner.layouts.insert(bindings.clone(), layout);
                 layout
             }
         };
@@ -659,14 +673,15 @@ impl Device for VulkanDevice {
         let Some(pipe) = inner.pipelines.get(&pipeline.0) else {
             return Err(Error::Invalid(format!("未知 pipeline id {}", pipeline.0)));
         };
-        if buffers.len() as u32 != pipe.bindings {
+        if buffers.len() != pipe.bindings.len() {
             return Err(Error::Invalid(format!(
                 "binding 数不匹配：kernel 需要 {}，传入 {}",
-                pipe.bindings,
+                pipe.bindings.len(),
                 buffers.len()
             )));
         }
         let (vk_pipeline, vk_layout, vk_cmd) = (pipe.pipeline, pipe.layout, inner.cmd_buf);
+        let binding_kinds = pipe.bindings.clone();
 
         // 收集 buffer 句柄，并生成缓存键（buffer id 列表）。
         let mut vk_buffers = Vec::with_capacity(buffers.len());
@@ -709,7 +724,10 @@ impl Device for VulkanDevice {
                             vk::WriteDescriptorSet::default()
                                 .dst_set(set)
                                 .dst_binding(i as u32)
-                                .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
+                                .descriptor_type(match binding_kinds[i] {
+                                    BindingKind::Storage => vk::DescriptorType::STORAGE_BUFFER,
+                                    BindingKind::Uniform => vk::DescriptorType::UNIFORM_BUFFER,
+                                })
                                 .buffer_info(&infos[i..i + 1])
                         })
                         .collect();

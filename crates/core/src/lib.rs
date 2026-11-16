@@ -55,9 +55,12 @@ pub enum KernelSource {
 }
 
 /// 一个 binding 的用途（P0 只支持 storage buffer）。
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum BindingKind {
+    /// storage buffer（只读或读写）。
     Storage,
+    /// uniform buffer（内核参数，例如 stride/batch）。
+    Uniform,
 }
 
 /// 一个待编译的计算内核。
