@@ -24,6 +24,9 @@ gpulib **6777 GFLOPS** vs wgpu **6090 GFLOPS**（同张 4060 Ti）。
 ```bash
 cd /d/KF/gpulib
 
+# 全部验收：集成测试 10 项，约 2 秒（需要可用的 Vulkan 驱动）
+cargo test -q --release -p gpulib-vulkan
+
 # 真实负载：driftnet 的三值全连接层（CPU 参考对照）
 cargo run --release -p gpulib-vulkan --example fc
 
