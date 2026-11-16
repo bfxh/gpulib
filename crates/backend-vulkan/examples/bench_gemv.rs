@@ -13,6 +13,7 @@ const GEMV_I8_SPV: &[u8] = include_bytes!("../../../kernels/gemv_i8.spv");
 const GEMV_TRIT_SPV: &[u8] = include_bytes!("../../../kernels/gemv_trit.spv");
 const GEMV_TRIT_IW_SPV: &[u8] = include_bytes!("../../../kernels/gemv_trit_iw.spv");
 const GEMV_TRIT_SW_SPV: &[u8] = include_bytes!("../../../kernels/gemv_trit_sw.spv");
+const GEMV_TRIT_TILE_SPV: &[u8] = include_bytes!("../../../kernels/gemv_trit_tile.spv");
 
 fn spv_words(bytes: &[u8]) -> Vec<u32> {
     bytes
@@ -209,11 +210,35 @@ fn main() {
         dev.sync().expect("同步");
     });
 
+    // ---------------- workgroup tiling 版 ----------------
+    // 复用交错布局的权重（b_wiw）与激活（b_xiw），只换 kernel。
+    let b_y_tile = dev.create_buffer(m * 4).expect("分配 y");
+    let b_p_tile = params_buf(&dev, m as u32, k as u32);
+    let tile_pipe = dev
+        .compile(&Kernel {
+            source: KernelSource::SpirV(spv_words(GEMV_TRIT_TILE_SPV)),
+            entry: "main".to_string(),
+            workgroup: [256, 1, 1],
+            bindings: vec![
+                BindingKind::Storage,
+                BindingKind::Storage,
+                BindingKind::Storage,
+                BindingKind::Uniform,
+            ],
+        })
+        .expect("编译 gemv_trit_tile");
+    let t_tile = bench(10, || {
+        dev.dispatch(tile_pipe, &[b_wiw, b_xiw, b_y_tile, b_p_tile], groups_i8)
+            .expect("派发 tiling");
+        dev.sync().expect("同步");
+    });
+
     // ---------------- 报告 ----------------
     let bw_i8 = i8_bytes as f64 / t_i8 / 1e9;
     let bw_trit = trit_bytes as f64 / t_trit / 1e9;
     let bw_iw = iw_bytes as f64 / t_iw / 1e9;
     let bw_sw = iw_bytes as f64 / t_sw / 1e9;
+    let bw_tile = iw_bytes as f64 / t_tile / 1e9;
 
     println!(
         "\nGEMV M={m} K={k}（{} 万次乘加，batch=1）",
@@ -244,10 +269,17 @@ fn main() {
         bw_sw
     );
     println!(
-        "\n  数据量比 {:.2}×｜int8→双数组 {:.2}×｜int8→交错 {:.2}×｜int8→swizzle {:.2}×",
+        "  trit tiling（{:>5.1} MB）：{:>7.3} ms｜{:>6.1} GB/s",
+        iw_bytes as f64 / 1e6,
+        t_tile * 1e3,
+        bw_tile
+    );
+    println!(
+        "\n  数据量比 {:.2}×｜双数组 {:.2}×｜交错 {:.2}×｜swizzle {:.2}×｜tiling {:.2}×",
         i8_bytes as f64 / trit_bytes as f64,
         t_i8 / t_trit,
         t_i8 / t_iw,
-        t_i8 / t_sw
+        t_i8 / t_sw,
+        t_i8 / t_tile
     );
 }
