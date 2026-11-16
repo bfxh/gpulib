@@ -2,6 +2,7 @@
 resolver = "3"
 members = [
     "crates/core",
+    "crates/spv-gen",
     "crates/backend-vulkan",
     "crates/backend-cann",
     "crates/backend-metal",

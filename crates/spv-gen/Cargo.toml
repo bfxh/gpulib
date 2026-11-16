@@ -1,0 +1,8 @@
+[package]
+name = "gpulib-spv-gen"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+naga = { version = "29", features = ["spv-out"] }
