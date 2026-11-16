@@ -278,12 +278,12 @@ impl VulkanDevice {
         Err(Error::Backend("找不到满足要求的内存类型".into()))
     }
 
-    /// 从内存池分配：先空闲列表首次适配，再 bump，最后新建一整块（64 MB 起）。
+    /// 从内存池分配：先空闲列表 best-fit，再 bump，最后新建一整块（64 MB 起）。
     ///
     /// `destroy_buffer` 把空间归还到所属块的空闲列表并合并相邻区间（`pool_free`），
     /// 所以稳态训练循环下块数恒定（`bench_pool_recycle` 验收：200 轮恒为 1 块）。
-    /// 首次适配不挑最小合适区间，形状抖动大时会切碎大块——这是已知取舍，
-    /// 见 `docs/BENCH.md` 的剩余优化。
+    /// best-fit 挑「够用的最小空闲区间」，避免拿大块去切小请求——首次适配在形状抖动时
+    /// 会切碎大块，导致后续大分配只能新建块（`bench_pool_bestfit` 验收：1 块 vs 2 块）。
     /// 返回 `(块索引, 块内偏移, 对齐后大小)`。
     fn pool_alloc(
         device: &ash::Device,
@@ -295,20 +295,28 @@ impl VulkanDevice {
         let align = alignment.max(256);
         let need = size.div_ceil(align) * align;
 
-        // 1) 空闲列表首次适配（回收后再分配）
-        for (idx, chunk) in chunks.iter_mut().enumerate() {
+        // 1) 空闲列表 best-fit：在所有块里挑「够用的最小空闲区间」。
+        //    代价是一次全扫描；空闲区间通常只有个位数，可忽略。
+        let mut best: Option<(usize, usize, u64, u64)> = None; // (块, 区间下标, 偏移, 长度)
+        for (idx, chunk) in chunks.iter().enumerate() {
             if chunk.mem_type != mem_type {
                 continue;
             }
-            if let Some(pos) = chunk.free.iter().position(|(_, len)| *len >= need) {
-                let (offset, len) = chunk.free.remove(pos);
-                let rest = len - need;
-                if rest > 0 {
-                    chunk.free.push((offset + need, rest));
-                    chunk.free.sort_by_key(|(o, _)| *o);
+            for (pos, &(offset, len)) in chunk.free.iter().enumerate() {
+                if len >= need && best.is_none_or(|(_, _, _, blen)| len < blen) {
+                    best = Some((idx, pos, offset, len));
                 }
-                return Ok((idx, offset, need));
             }
+        }
+        if let Some((idx, pos, offset, len)) = best {
+            let chunk = &mut chunks[idx];
+            chunk.free.remove(pos);
+            let rest = len - need;
+            if rest > 0 {
+                chunk.free.push((offset + need, rest));
+                chunk.free.sort_by_key(|(o, _)| *o);
+            }
+            return Ok((idx, offset, need));
         }
 
         // 2) 已有块 bump
