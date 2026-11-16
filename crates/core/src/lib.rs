@@ -168,5 +168,11 @@ pub fn download_f32<D: Device + ?Sized>(dev: &D, buffer: Buffer) -> Result<Vec<f
             bytes.len()
         )));
     }
+    // 空 buffer 必须早退：`bytemuck::cast_slice` 会对空 slice 做对齐检查，
+    // 而空 `Vec<u8>` 的指针是 dangling（对齐 1），会 panic
+    // （`cast_slice>TargetAlignmentGreaterAndInputNotAligned`）。
+    if bytes.is_empty() {
+        return Ok(Vec::new());
+    }
     Ok(bytemuck::cast_slice(&bytes).to_vec())
 }

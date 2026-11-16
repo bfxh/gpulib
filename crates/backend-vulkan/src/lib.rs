@@ -145,6 +145,13 @@ pub struct VulkanDevice {
     queue_family: u32,
     mem_props: vk::PhysicalDeviceMemoryProperties,
     inner: Mutex<Inner>,
+    /// 串行化「写 staging → 提交拷贝」整段。
+    ///
+    /// staging 是所有 upload/download 复用的一块中转缓冲，而 `upload` 原本是
+    /// 「锁内写 staging → 解锁 → `submit_copy` 重新加锁提交」——中间那段窗口里
+    /// 另一个线程会覆盖 staging，导致数据串写。这把锁把整段串起来。
+    /// 加锁顺序固定为 `staging_lock → inner`，不会与 `inner` 形成环。
+    staging_lock: Mutex<()>,
     name: String,
 }
 
@@ -211,6 +218,7 @@ impl VulkanDevice {
             queue_family,
             mem_props,
             inner: Mutex::new(inner),
+            staging_lock: Mutex::new(()),
             name: format!("vulkan/{name}"),
         })
     }
@@ -402,6 +410,11 @@ impl VulkanDevice {
     /// staging 是复用的一块，闭包内**不得**再发起 `upload`/`download`（会覆写它），
     /// 也不得再锁 `inner`（会自锁）。用于「拷回来就地处理」，省掉一次中转 memcpy。
     fn with_staging<T>(&self, buffer: Buffer, f: impl FnOnce(*const u8, usize) -> T) -> Result<T> {
+        // 持锁到函数结束（含闭包执行）：确保闭包读 staging 时没有别的线程覆写它。
+        let _staging_guard = self
+            .staging_lock
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let (src, len) = {
             let inner = self.inner.lock().expect("锁被污染");
             let gpu = inner
@@ -675,6 +688,11 @@ impl Device for VulkanDevice {
         if data.is_empty() {
             return Ok(());
         }
+        // 持锁到函数结束：保证「写 staging」与「提交拷贝」不被其他线程插入。
+        let _staging_guard = self
+            .staging_lock
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let dst = {
             let inner = self.inner.lock().expect("锁被污染");
             let gpu = inner
@@ -716,6 +734,11 @@ impl Device for VulkanDevice {
         if items.is_empty() {
             return Ok(());
         }
+        // 同上：整段持 staging 锁，避免并发 upload 互相覆盖中转缓冲。
+        let _staging_guard = self
+            .staging_lock
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         // 1) 解析目标句柄 + 规划 staging 布局（连续排布）
         let mut plan: Vec<(vk::Buffer, u64, usize)> = Vec::with_capacity(items.len());
         let mut total = 0usize;
