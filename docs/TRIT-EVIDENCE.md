@@ -128,6 +128,12 @@ lane+64、lane+96 四个 word，warp 内 32 个线程每次迭代正好覆盖连
 **4.95× 加速**，正确性 4096 行全部与标量参考一致。访存效率从 14% 提到 68%，
 距上界仍有 1.46× 空间。
 
+**那 1.46× 是什么**：kernel 内置「只读不乘」变体（2 popc/word）做对照——砍掉
+一半 popc 只快 3.3%（6.80 → 6.57 µs），所以 **ALU 不是瓶颈**；只读变体仍只有
+637.9 GB/s（上界 902.2），差距来自 `subgroupAdd` 的 warp 内归约：K=4096 时每
+线程只处理 4 个 word（约 12 条计算指令），5 步 shuffle 占约 30%。K 更大时归约
+会自然摊薄。
+
 > 命令：`cargo run --release -p gpulib-vulkan --example subgroup_gemv`
 
 ### 第 4 级：prefill（batch>1）— 4.72×
