@@ -18,6 +18,7 @@
 pub mod binary;
 pub mod control_flow;
 pub mod dataflow;
+pub mod edit;
 pub mod types;
 pub mod rewrite;
 
