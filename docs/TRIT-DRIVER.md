@@ -68,6 +68,19 @@ gpu-unlock 依赖固件漏洞（NVIDIA 一个补丁就能封），而编译器�
 
 ### L0 · 自有 SPIR-V 后端（Windows 现在就能做）
 
+**2026-11-17 验证：绕过路径已跑通。** 用 naga 的 **IR API 直接构造**（跳过前端的
+WGSL 解析），成功生成带 `OpGroupNonUniformBallot` 的 SPIR-V
+（`examples/spv_ir_probe.rs`，167 字 / 668 字节）。三个踩坑细节：
+
+1. 必须显式加 `Statement::Emit` 声明表达式可见范围
+2. 只能 Emit「需要计算的表达式」（`Binary` / `Access`）；`FunctionArgument` /
+   `Literal` 自动可见，重复 Emit 会报 `ExpressionAlreadyInScope`
+3. `Range` 用 `Range::from_index_range(.., &arena)`（`arena` 模块私有，不能用
+   `Range::from`）
+
+结论：**不用手写 SPIR-V 二进制**——沿用 naga 的 SPIR-V 后端、只跳过 WGSL 前端，
+就能突破 `enable subgroups` 的限制。
+
 **为什么必须自己写**：naga 29 实测挡住了两条路——
 
 - `enable subgroups;` 被标为 `Unimplemented`（`enable_extension.rs:150`）→ 用不了 `subgroupShuffle`，
