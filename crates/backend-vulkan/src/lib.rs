@@ -11,6 +11,8 @@ use std::sync::Mutex;
 
 /// 内置量化 kernel（f32 → int8），让 `download_q8` 不必让调用方自己拼 kernel。
 const QUANT_SPV: &[u8] = include_bytes!("../../../kernels/quantize_q8.spv");
+/// 内置反量化 kernel（int8 → f32），让 `upload_q8` 对称于 `download_q8`。
+const DEQUANT_SPV: &[u8] = include_bytes!("../../../kernels/dequantize_q8.spv");
 
 struct GpuBuffer {
     buffer: vk::Buffer,
@@ -60,6 +62,8 @@ struct Inner {
     cmd_buf: vk::CommandBuffer,
     /// 内置量化 kernel 的 pipeline（首次 `download_q8` 时编译并缓存）。
     quant_pipeline: Option<PipelineId>,
+    /// 内置反量化 kernel 的 pipeline（首次 `upload_q8` 时编译并缓存）。
+    dequant_pipeline: Option<PipelineId>,
     /// 上传/回读用的 host-visible 中转（对应 gpu.rs 里的 staging 模式）。
     staging: Option<Staging>,
     /// descriptor set 按 buffer 组合缓存（P1：不再每次 dispatch 分配/释放）。
@@ -191,6 +195,7 @@ impl VulkanDevice {
             cmd_pool,
             cmd_buf: cmd_bufs[0],
             quant_pipeline: None,
+            dequant_pipeline: None,
             staging: None,
             set_cache: HashMap::new(),
             cmd_open: false,
@@ -752,6 +757,90 @@ impl Device for VulkanDevice {
                 }
             }
             Ok(out)
+        })();
+
+        let _ = self.destroy_buffer(qbuf);
+        let _ = self.destroy_buffer(pbuf);
+        result
+    }
+
+    fn upload_q8(&self, buffer: Buffer, data: &[i8], scale: f32) -> Result<()> {
+        let n = data.len();
+        if n == 0 {
+            return Ok(());
+        }
+        // 目标 buffer 必须能装下 n 个 f32
+        let dst_len = {
+            let inner = self.inner.lock().expect("锁被污染");
+            let gpu = inner
+                .buffers
+                .get(&buffer.id.0)
+                .ok_or_else(|| Error::Invalid(format!("未知 buffer id {}", buffer.id.0)))?;
+            gpu.len
+        };
+        if dst_len < n * 4 {
+            return Err(Error::Invalid(format!(
+                "upload_q8：目标 buffer {dst_len} 字节 < 需要 {}",
+                n * 4
+            )));
+        }
+
+        // 1) 打包 int8 → u32（每 4 个一组）
+        let qn = n.div_ceil(4);
+        let mut packed = vec![0u32; qn];
+        for (i, &v) in data.iter().enumerate() {
+            packed[i / 4] |= (v as u8 as u32) << ((i % 4) * 8);
+        }
+
+        // 2) 上传打包数据 + 参数
+        let raw: Vec<u8> = packed.iter().flat_map(|x| x.to_le_bytes()).collect();
+        let qbuf = self.create_buffer(qn * 4)?;
+        self.upload(qbuf, &raw)?;
+        let pbuf = {
+            let b = self.create_buffer(16)?;
+            let mut bytes = Vec::with_capacity(16);
+            bytes.extend_from_slice(&(qn as u32).to_le_bytes());
+            bytes.extend_from_slice(&scale.to_bits().to_le_bytes());
+            bytes.resize(16, 0);
+            self.upload(b, &bytes)?;
+            b
+        };
+
+        // 3) 取或建反量化 pipeline
+        let pipe = {
+            let cached = {
+                let inner = self.inner.lock().expect("锁被污染");
+                inner.dequant_pipeline
+            };
+            match cached {
+                Some(p) => p,
+                None => {
+                    let spv: Vec<u32> = DEQUANT_SPV
+                        .chunks_exact(4)
+                        .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+                        .collect();
+                    let kernel = Kernel {
+                        source: KernelSource::SpirV(spv),
+                        entry: "main".to_string(),
+                        workgroup: [256, 1, 1],
+                        bindings: vec![
+                            BindingKind::Storage,
+                            BindingKind::Storage,
+                            BindingKind::Uniform,
+                        ],
+                    };
+                    let p = self.compile(&kernel)?;
+                    self.inner.lock().expect("锁被污染").dequant_pipeline = Some(p);
+                    p
+                }
+            }
+        };
+
+        // 4) 反量化进目标 buffer
+        let groups = [(qn as u32).div_ceil(256), 1, 1];
+        let result = (|| -> Result<()> {
+            self.dispatch(pipe, &[qbuf, buffer, pbuf], groups)?;
+            self.sync()
         })();
 
         let _ = self.destroy_buffer(qbuf);

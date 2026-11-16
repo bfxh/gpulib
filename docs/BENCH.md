@@ -22,6 +22,23 @@
 量化 kernel `kernels/quantize_q8.wgsl`：`q = clamp(round(x/scale), -127, 127)`，
 4 个 int8 打包进一个 u32。
 
+## upload_q8（负结果，2026-11-17）
+
+`upload_q8` 与 `download_q8` 对称：int8 上传 + GPU 反量化，传输量 1/4。
+
+| 数据量 | 直接上传 f32 | upload_q8 | 变化 |
+|---|---:|---:|---:|
+| 4 MB | 0.97 ms | 1.60 ms | **+64.8%** |
+| 64 MB | 16.49 ms | 22.70 ms | **+37.6%** |
+
+**负结果**：反量化 kernel 的 `dispatch + sync` 固定开销（约 6 ms）超过了传输节省。
+数据量越大摊薄越慢，但即使 64 MB 仍跑不赢。
+
+**保留 API 的理由**：与 `download_q8` 对称；未来可用异步 dispatch（不等 sync）把 kernel
+开销藏进其他计算。当前实现是同步的，所以亏。
+
+正确性：往返最大误差 5.0001e-3 ≤ scale/2 ✓。
+
 **端到端验证**（`examples/bench_conv_quant.rs`）
 
 | 流程 | 耗时 |

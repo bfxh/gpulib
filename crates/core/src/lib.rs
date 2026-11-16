@@ -118,6 +118,14 @@ pub trait Device: Send + Sync {
         Err(Error::Unimplemented("download_q8：该后端未提供内置量化"))
     }
 
+    /// 把 int8 数据上传并反量化到 f32 buffer：**只传 1/4 数据**（GPU 内反量化）。
+    ///
+    /// 还原：`buffer[i] = data[i] as f32 * scale`。默认未实现；提供内置反量化 kernel
+    /// 的后端（Vulkan）会覆盖它。
+    fn upload_q8(&self, _buffer: Buffer, _data: &[i8], _scale: f32) -> Result<()> {
+        Err(Error::Unimplemented("upload_q8：该后端未提供内置反量化"))
+    }
+
     /// 编译内核（着色器 + 入口 + workgroup），结果可复用。
     fn compile(&self, kernel: &Kernel) -> Result<PipelineId>;
 
