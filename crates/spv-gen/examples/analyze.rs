@@ -146,6 +146,36 @@ fn main() {
         println!("  …（其余 {} 条同构）", popcs.len() - 3);
     }
 
+    // ---- 3b. 控制流 ----
+    let cfg = module.cfg();
+    println!(
+        "\n控制流：{} 个基本块｜回边 {:?}｜循环头 {:?}",
+        cfg.blocks.len(),
+        cfg.back_edges(),
+        cfg.loop_headers()
+    );
+    let in_loop_n = popcs
+        .iter()
+        .filter(|(idx, _)| {
+            module
+                .block_of_instruction(&cfg, *idx)
+                .map(|b| cfg.in_loop(b))
+                .unwrap_or(false)
+        })
+        .count();
+    println!(
+        "  {} 次 popc 中，{} 次位于循环体内",
+        popcs.len(),
+        in_loop_n
+    );
+    for (idx, _) in popcs.iter().take(2) {
+        let blk = module.block_of_instruction(&cfg, *idx);
+        println!(
+            "    [指令 {idx}] 块 {blk:?}，循环内={}",
+            blk.map(|b| cfg.in_loop(b)).unwrap_or(false)
+        );
+    }
+
     // ---- 4. 死代码 ----
     let unused = du.unused_ids();
     println!("\n无人使用的定义：{} 个", unused.len());

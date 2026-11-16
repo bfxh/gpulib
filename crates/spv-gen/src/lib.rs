@@ -16,6 +16,7 @@
 //! - 每 workgroup 256 线程 = 8 个 warp，dispatch 组数为 `ceil(m / 8)`
 
 pub mod binary;
+pub mod control_flow;
 pub mod dataflow;
 pub mod types;
 pub mod rewrite;
