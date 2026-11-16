@@ -9,6 +9,9 @@ use gpulib_core::{BindingKind, Buffer, BufferId, Device, Error, Kernel, KernelSo
 use std::collections::HashMap;
 use std::sync::Mutex;
 
+/// 内置量化 kernel（f32 → int8），让 `download_q8` 不必让调用方自己拼 kernel。
+const QUANT_SPV: &[u8] = include_bytes!("../../../kernels/quantize_q8.spv");
+
 struct GpuBuffer {
     buffer: vk::Buffer,
     /// 所属内存块索引与块内偏移（内存池子分配）。
@@ -55,6 +58,8 @@ struct Inner {
     desc_pool: vk::DescriptorPool,
     cmd_pool: vk::CommandPool,
     cmd_buf: vk::CommandBuffer,
+    /// 内置量化 kernel 的 pipeline（首次 `download_q8` 时编译并缓存）。
+    quant_pipeline: Option<PipelineId>,
     /// 上传/回读用的 host-visible 中转（对应 gpu.rs 里的 staging 模式）。
     staging: Option<Staging>,
     /// descriptor set 按 buffer 组合缓存（P1：不再每次 dispatch 分配/释放）。
@@ -185,6 +190,7 @@ impl VulkanDevice {
             desc_pool,
             cmd_pool,
             cmd_buf: cmd_bufs[0],
+            quant_pipeline: None,
             staging: None,
             set_cache: HashMap::new(),
             cmd_open: false,
@@ -671,6 +677,86 @@ impl Device for VulkanDevice {
             });
         }
         Ok(out)
+    }
+
+    fn download_q8(&self, buffer: Buffer, scale: f32) -> Result<Vec<i8>> {
+        // f32 元素数 = 字节数 / 4
+        let n = {
+            let inner = self.inner.lock().expect("锁被污染");
+            let gpu = inner
+                .buffers
+                .get(&buffer.id.0)
+                .ok_or_else(|| Error::Invalid(format!("未知 buffer id {}", buffer.id.0)))?;
+            gpu.len / 4
+        };
+        if n == 0 {
+            return Ok(Vec::new());
+        }
+        let qn = n.div_ceil(4); // 打包后的 u32 个数
+
+        // 临时 buffer：int8 结果 + 参数（qn, scale）
+        let qbuf = self.create_buffer(qn * 4)?;
+        let pbuf = {
+            let b = self.create_buffer(16)?;
+            let mut bytes = Vec::with_capacity(16);
+            bytes.extend_from_slice(&(qn as u32).to_le_bytes());
+            bytes.extend_from_slice(&scale.to_bits().to_le_bytes());
+            bytes.resize(16, 0);
+            self.upload(b, &bytes)?;
+            b
+        };
+
+        // 取或建量化 pipeline（首次调用时编译，之后复用）
+        let pipe = {
+            let cached = {
+                let inner = self.inner.lock().expect("锁被污染");
+                inner.quant_pipeline
+            };
+            match cached {
+                Some(p) => p,
+                None => {
+                    let spv: Vec<u32> = QUANT_SPV
+                        .chunks_exact(4)
+                        .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+                        .collect();
+                    let kernel = Kernel {
+                        source: KernelSource::SpirV(spv),
+                        entry: "main".to_string(),
+                        workgroup: [256, 1, 1],
+                        bindings: vec![
+                            BindingKind::Storage,
+                            BindingKind::Storage,
+                            BindingKind::Uniform,
+                        ],
+                    };
+                    let p = self.compile(&kernel)?;
+                    self.inner.lock().expect("锁被污染").quant_pipeline = Some(p);
+                    p
+                }
+            }
+        };
+
+        let groups = [(qn as u32).div_ceil(256), 1, 1];
+        let result = (|| -> Result<Vec<i8>> {
+            self.dispatch(pipe, &[buffer, qbuf, pbuf], groups)?;
+            self.sync()?;
+            let raw = self.download(qbuf)?;
+            let mut out = Vec::with_capacity(n);
+            for word in raw.chunks_exact(4) {
+                let packed = u32::from_le_bytes([word[0], word[1], word[2], word[3]]);
+                for j in 0..4usize {
+                    if out.len() >= n {
+                        break;
+                    }
+                    out.push(((packed >> (8 * j)) & 0xff) as u8 as i8);
+                }
+            }
+            Ok(out)
+        })();
+
+        let _ = self.destroy_buffer(qbuf);
+        let _ = self.destroy_buffer(pbuf);
+        result
     }
 
     fn compile(&self, kernel: &Kernel) -> Result<PipelineId> {

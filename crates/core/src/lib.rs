@@ -110,6 +110,14 @@ pub trait Device: Send + Sync {
     /// 设备 → 主机。
     fn download(&self, buffer: Buffer) -> Result<Vec<u8>>;
 
+    /// 把 f32 buffer 量化成 int8 并回读：**只回读 1/4 数据**（GPU 内量化）。
+    ///
+    /// 反量化：`value ≈ q as f32 * scale`。默认未实现；提供内置量化 kernel 的后端
+    /// （Vulkan）会覆盖它。
+    fn download_q8(&self, _buffer: Buffer, _scale: f32) -> Result<Vec<i8>> {
+        Err(Error::Unimplemented("download_q8：该后端未提供内置量化"))
+    }
+
     /// 编译内核（着色器 + 入口 + workgroup），结果可复用。
     fn compile(&self, kernel: &Kernel) -> Result<PipelineId>;
 
