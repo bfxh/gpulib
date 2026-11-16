@@ -1,0 +1,121 @@
+//! compute-only GPU 抽象层。
+//!
+//! 只定义 `Device` / `Buffer` / `Kernel` / `Pipeline` 四项抽象，不依赖任何图形栈。
+//! 具体实现由各后端 crate 提供（Vulkan / Metal / CANN / CUDA）。
+
+use std::fmt;
+
+/// 后端无关的错误。
+#[derive(Debug)]
+pub enum Error {
+    /// 该后端尚未实现这个能力。
+    Unimplemented(&'static str),
+    /// 后端返回的错误（驱动、API、验证失败）。
+    Backend(String),
+    /// 调用方给的参数非法。
+    Invalid(String),
+}
+
+impl fmt::Display for Error {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Error::Unimplemented(what) => write!(f, "后端未实现：{what}"),
+            Error::Backend(msg) => write!(f, "后端错误：{msg}"),
+            Error::Invalid(msg) => write!(f, "参数非法：{msg}"),
+        }
+    }
+}
+
+impl std::error::Error for Error {}
+
+pub type Result<T> = std::result::Result<T, Error>;
+
+/// 缓冲区句柄（由后端分配并解释）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct BufferId(pub u64);
+
+/// 一个已分配的 GPU 缓冲区，`len` 以字节计。
+#[derive(Clone, Copy, Debug)]
+pub struct Buffer {
+    pub id: BufferId,
+    pub len: usize,
+}
+
+/// 计算内核的着色器来源。
+#[derive(Clone, Debug)]
+pub enum KernelSource {
+    /// 预编译的 SPIR-V（Vulkan）。
+    SpirV(Vec<u32>),
+    /// GLSL 源码（由后端编译成 SPIR-V）。
+    Glsl(String),
+    /// Metal Shading Language。
+    Msl(String),
+    /// AscendC 源码（昇腾）。
+    AscendC(String),
+}
+
+/// 一个 binding 的用途（P0 只支持 storage buffer）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BindingKind {
+    Storage,
+}
+
+/// 一个待编译的计算内核。
+#[derive(Clone, Debug)]
+pub struct Kernel {
+    pub source: KernelSource,
+    /// 入口函数名。
+    pub entry: String,
+    /// workgroup 大小 (x, y, z)。
+    pub workgroup: [u32; 3],
+    /// 每个 binding 的用途，顺序必须与 `dispatch` 传入的 `buffers` 一致。
+    pub bindings: Vec<BindingKind>,
+}
+
+/// 已编译的管线句柄。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct PipelineId(pub u64);
+
+/// 后端必须实现的设备接口。
+///
+/// 设计约束：只暴露 compute 需要的东西。没有纹理、没有渲染通道、没有 bind group 样板——
+/// 绑定顺序就是 `dispatch` 里的 `buffers` 顺序，由后端映射到自己的描述符。
+pub trait Device: Send + Sync {
+    /// 后端名称，例如 `vulkan/nvidia`、`metal/apple`、`cann/ascend`。
+    fn name(&self) -> &str;
+
+    /// 分配 `len` 字节的 device buffer（同时可作为读写目标）。
+    fn create_buffer(&self, len: usize) -> Result<Buffer>;
+
+    /// 主机 → 设备。
+    fn upload(&self, buffer: Buffer, data: &[u8]) -> Result<()>;
+
+    /// 设备 → 主机。
+    fn download(&self, buffer: Buffer) -> Result<Vec<u8>>;
+
+    /// 编译内核（着色器 + 入口 + workgroup），结果可复用。
+    fn compile(&self, kernel: &Kernel) -> Result<PipelineId>;
+
+    /// 按 `buffers` 的顺序绑定后派发 `groups` 个 workgroup。
+    fn dispatch(&self, pipeline: PipelineId, buffers: &[Buffer], groups: [u32; 3]) -> Result<()>;
+
+    /// 等待设备完成所有已提交的工作。
+    fn sync(&self) -> Result<()>;
+}
+
+/// 把 f32 切片按字节上传的便捷封装。
+pub fn upload_f32<D: Device + ?Sized>(dev: &D, buffer: Buffer, data: &[f32]) -> Result<()> {
+    dev.upload(buffer, bytemuck::cast_slice(data))
+}
+
+/// 把缓冲区下载成 f32 向量。
+pub fn download_f32<D: Device + ?Sized>(dev: &D, buffer: Buffer) -> Result<Vec<f32>> {
+    let bytes = dev.download(buffer)?;
+    if bytes.len() % 4 != 0 {
+        return Err(Error::Invalid(format!(
+            "缓冲区长度 {} 不是 4 的倍数，无法按 f32 解释",
+            bytes.len()
+        )));
+    }
+    Ok(bytemuck::cast_slice(&bytes).to_vec())
+}

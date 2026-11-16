@@ -1,0 +1,477 @@
+//! Vulkan 后端（ash）。P0：instance / 设备 / buffer / compute pipeline / dispatch。
+//!
+//! 设计约束：只做 compute——不创建 surface、不涉及图形管线。
+//! P0 简化：所有 buffer 用 HOST_VISIBLE|HOST_COHERENT 内存（便于上传/回读），
+//! 每个 buffer 独立分配，dispatch 同步等待。性能优化留到 P1。
+
+use ash::vk;
+use gpulib_core::{BindingKind, Buffer, BufferId, Device, Error, Kernel, KernelSource, PipelineId, Result};
+use std::collections::HashMap;
+use std::sync::Mutex;
+
+struct GpuBuffer {
+    buffer: vk::Buffer,
+    memory: vk::DeviceMemory,
+    len: usize,
+}
+
+struct Pipeline {
+    pipeline: vk::Pipeline,
+    layout: vk::PipelineLayout,
+    set_layout: vk::DescriptorSetLayout,
+    bindings: u32,
+}
+
+struct Inner {
+    buffers: HashMap<u64, GpuBuffer>,
+    pipelines: HashMap<u64, Pipeline>,
+    /// 按 binding 数量缓存 descriptor set layout。
+    layouts: HashMap<u32, vk::DescriptorSetLayout>,
+    desc_pool: vk::DescriptorPool,
+    cmd_pool: vk::CommandPool,
+    cmd_buf: vk::CommandBuffer,
+    next_id: u64,
+}
+
+/// 一个 Vulkan 计算设备。
+pub struct VulkanDevice {
+    _entry: ash::Entry,
+    instance: ash::Instance,
+    device: ash::Device,
+    #[allow(dead_code)]
+    physical: vk::PhysicalDevice,
+    queue: vk::Queue,
+    #[allow(dead_code)]
+    queue_family: u32,
+    mem_props: vk::PhysicalDeviceMemoryProperties,
+    inner: Mutex<Inner>,
+    name: String,
+}
+
+impl VulkanDevice {
+    pub fn new() -> Result<Self> {
+        // SAFETY: ash 的 FFI 调用；loader 由显卡驱动提供。
+        let entry = unsafe { ash::Entry::load() }
+            .map_err(|e| Error::Backend(format!("加载 Vulkan loader 失败：{e}")))?;
+
+        let app_info = vk::ApplicationInfo::default()
+            .application_name(c"gpulib")
+            .api_version(vk::make_api_version(0, 1, 1, 0));
+        let create_info = vk::InstanceCreateInfo::default().application_info(&app_info);
+        let instance = unsafe { entry.create_instance(&create_info, None) }
+            .map_err(|e| Error::Backend(format!("创建 instance 失败：{e}")))?;
+
+        let physicals = unsafe { instance.enumerate_physical_devices() }
+            .map_err(|e| Error::Backend(format!("枚举物理设备失败：{e}")))?;
+        if physicals.is_empty() {
+            return Err(Error::Backend("没有可用的 Vulkan 物理设备".into()));
+        }
+
+        let mut chosen: Option<(vk::PhysicalDevice, u32, String)> = None;
+        for &physical in &physicals {
+            let props = unsafe { instance.get_physical_device_properties(physical) };
+            let families = unsafe { instance.get_physical_device_queue_family_properties(physical) };
+            for (family_index, family) in families.iter().enumerate() {
+                if family.queue_flags.contains(vk::QueueFlags::COMPUTE) {
+                    let name = unsafe { std::ffi::CStr::from_ptr(props.device_name.as_ptr()) }
+                        .to_string_lossy()
+                        .into_owned();
+                    chosen = Some((physical, family_index as u32, name));
+                    break;
+                }
+            }
+            if chosen.is_some() {
+                break;
+            }
+        }
+        let Some((physical, queue_family, name)) = chosen else {
+            return Err(Error::Backend("没有带 compute 队列的 Vulkan 设备".into()));
+        };
+
+        let priorities = [1.0f32];
+        let queue_info = vk::DeviceQueueCreateInfo::default()
+            .queue_family_index(queue_family)
+            .queue_priorities(&priorities);
+        let queue_infos = [queue_info];
+        let device_info = vk::DeviceCreateInfo::default().queue_create_infos(&queue_infos);
+        let device = unsafe { instance.create_device(physical, &device_info, None) }
+            .map_err(|e| Error::Backend(format!("创建逻辑设备失败：{e}")))?;
+        let queue = unsafe { device.get_device_queue(queue_family, 0) };
+
+        let mem_props = unsafe { instance.get_physical_device_memory_properties(physical) };
+        let inner = Self::make_inner(&device)?;
+
+        Ok(Self {
+            _entry: entry,
+            instance,
+            device,
+            physical,
+            queue,
+            queue_family,
+            mem_props,
+            inner: Mutex::new(inner),
+            name: format!("vulkan/{name}"),
+        })
+    }
+
+    fn make_inner(device: &ash::Device) -> Result<Inner> {
+        let sizes = [vk::DescriptorPoolSize {
+            ty: vk::DescriptorType::STORAGE_BUFFER,
+            descriptor_count: 1024,
+        }];
+        let pool_info = vk::DescriptorPoolCreateInfo::default()
+            .pool_sizes(&sizes)
+            .max_sets(256)
+            .flags(vk::DescriptorPoolCreateFlags::FREE_DESCRIPTOR_SET);
+        // SAFETY: 池由 device 创建并在 Drop 里销毁。
+        let desc_pool = unsafe { device.create_descriptor_pool(&pool_info, None) }
+            .map_err(|e| Error::Backend(format!("创建 descriptor pool 失败：{e}")))?;
+
+        let cmd_pool_info = vk::CommandPoolCreateInfo::default()
+            .queue_family_index(0)
+            .flags(vk::CommandPoolCreateFlags::RESET_COMMAND_BUFFER);
+        let cmd_pool = unsafe { device.create_command_pool(&cmd_pool_info, None) }
+            .map_err(|e| Error::Backend(format!("创建命令池失败：{e}")))?;
+        let alloc_info = vk::CommandBufferAllocateInfo::default()
+            .command_pool(cmd_pool)
+            .level(vk::CommandBufferLevel::PRIMARY)
+            .command_buffer_count(1);
+        let cmd_bufs = unsafe { device.allocate_command_buffers(&alloc_info) }
+            .map_err(|e| Error::Backend(format!("分配命令缓冲失败：{e}")))?;
+
+        Ok(Inner {
+            buffers: HashMap::new(),
+            pipelines: HashMap::new(),
+            layouts: HashMap::new(),
+            desc_pool,
+            cmd_pool,
+            cmd_buf: cmd_bufs[0],
+            next_id: 1,
+        })
+    }
+
+    fn find_memory_type(&self, bits: u32, want: vk::MemoryPropertyFlags) -> Result<u32> {
+        for i in 0..self.mem_props.memory_type_count {
+            if bits & (1 << i) != 0 && self.mem_props.memory_types[i as usize].property_flags.contains(want) {
+                return Ok(i);
+            }
+        }
+        Err(Error::Backend("找不到满足要求的内存类型".into()))
+    }
+
+    fn descriptor_set_layout(&self, device: &ash::Device, bindings: u32) -> Result<vk::DescriptorSetLayout> {
+        let entries: Vec<vk::DescriptorSetLayoutBinding> = (0..bindings)
+            .map(|i| {
+                vk::DescriptorSetLayoutBinding::default()
+                    .binding(i)
+                    .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
+                    .descriptor_count(1)
+                    .stage_flags(vk::ShaderStageFlags::COMPUTE)
+            })
+            .collect();
+        let info = vk::DescriptorSetLayoutCreateInfo::default().bindings(&entries);
+        // SAFETY: 创建后由调用方缓存并在 Drop 里销毁。
+        unsafe { device.create_descriptor_set_layout(&info, None) }
+            .map_err(|e| Error::Backend(format!("创建 descriptor set layout 失败：{e}")))
+    }
+}
+
+impl Device for VulkanDevice {
+    fn name(&self) -> &str {
+        &self.name
+    }
+
+    fn create_buffer(&self, len: usize) -> Result<Buffer> {
+        let inner = self.inner.lock().expect("锁被污染");
+        let buffer_info = vk::BufferCreateInfo::default()
+            .size(len as u64)
+            .usage(vk::BufferUsageFlags::STORAGE_BUFFER)
+            .sharing_mode(vk::SharingMode::EXCLUSIVE);
+        // SAFETY: 句柄在 drop 时随 Inner 一起销毁。
+        let buffer = unsafe { self.device.create_buffer(&buffer_info, None) }
+            .map_err(|e| Error::Backend(format!("创建 buffer 失败：{e}")))?;
+        let req = unsafe { self.device.get_buffer_memory_requirements(buffer) };
+        let mem_type = self.find_memory_type(
+            req.memory_type_bits,
+            vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT,
+        )?;
+        let alloc = vk::MemoryAllocateInfo::default()
+            .allocation_size(req.size)
+            .memory_type_index(mem_type);
+        let memory = unsafe { self.device.allocate_memory(&alloc, None) }
+            .map_err(|e| Error::Backend(format!("分配显存失败：{e}")))?;
+        unsafe { self.device.bind_buffer_memory(buffer, memory, 0) }
+            .map_err(|e| Error::Backend(format!("绑定 buffer 内存失败：{e}")))?;
+
+        let id = inner.next_id;
+        drop(inner);
+        let mut inner = self.inner.lock().expect("锁被污染");
+        inner.next_id += 1;
+        inner.buffers.insert(id, GpuBuffer { buffer, memory, len });
+        Ok(Buffer { id: BufferId(id), len })
+    }
+
+    fn upload(&self, buffer: Buffer, data: &[u8]) -> Result<()> {
+        let inner = self.inner.lock().expect("锁被污染");
+        let gpu = inner
+            .buffers
+            .get(&buffer.id.0)
+            .ok_or_else(|| Error::Invalid(format!("未知 buffer id {}", buffer.id.0)))?;
+        if data.len() > gpu.len {
+            return Err(Error::Invalid(format!(
+                "上传 {} 字节超过 buffer 容量 {}",
+                data.len(),
+                gpu.len
+            )));
+        }
+        // SAFETY: 内存是 HOST_VISIBLE|HOST_COHERENT，映射后立即写完并解映射。
+        unsafe {
+            let ptr = self
+                .device
+                .map_memory(gpu.memory, 0, data.len() as u64, vk::MemoryMapFlags::empty())
+                .map_err(|e| Error::Backend(format!("map_memory 失败：{e}")))?;
+            std::ptr::copy_nonoverlapping(data.as_ptr(), ptr as *mut u8, data.len());
+            self.device.unmap_memory(gpu.memory);
+        }
+        Ok(())
+    }
+
+    fn download(&self, buffer: Buffer) -> Result<Vec<u8>> {
+        let inner = self.inner.lock().expect("锁被污染");
+        let gpu = inner
+            .buffers
+            .get(&buffer.id.0)
+            .ok_or_else(|| Error::Invalid(format!("未知 buffer id {}", buffer.id.0)))?;
+        let mut out = vec![0u8; gpu.len];
+        // SAFETY: 同上；读取前调用方应已 sync。
+        unsafe {
+            let ptr = self
+                .device
+                .map_memory(gpu.memory, 0, gpu.len as u64, vk::MemoryMapFlags::empty())
+                .map_err(|e| Error::Backend(format!("map_memory 失败：{e}")))?;
+            std::ptr::copy_nonoverlapping(ptr as *const u8, out.as_mut_ptr(), gpu.len);
+            self.device.unmap_memory(gpu.memory);
+        }
+        Ok(out)
+    }
+
+    fn compile(&self, kernel: &Kernel) -> Result<PipelineId> {
+        let words = match &kernel.source {
+            KernelSource::SpirV(words) => words.clone(),
+            _ => {
+                return Err(Error::Unimplemented(
+                    "P0 只支持预编译 SPIR-V（其他来源在各自后端实现）",
+                ))
+            }
+        };
+        let bindings = kernel.bindings.len() as u32;
+        if kernel.bindings.iter().any(|b| *b != BindingKind::Storage) {
+            return Err(Error::Unimplemented("P0 只支持 Storage binding"));
+        }
+
+        let mut inner = self.inner.lock().expect("锁被污染");
+        let set_layout = match inner.layouts.get(&bindings) {
+            Some(layout) => *layout,
+            None => {
+                let layout = self.descriptor_set_layout(&self.device, bindings)?;
+                inner.layouts.insert(bindings, layout);
+                layout
+            }
+        };
+
+        let entry = std::ffi::CString::new(kernel.entry.clone())
+            .map_err(|e| Error::Invalid(format!("入口名含 NUL：{e}")))?;
+        // SAFETY: SPIR-V 由 gen_spirv 生成并随仓库固化。
+        unsafe {
+            let module_info = vk::ShaderModuleCreateInfo::default().code(&words);
+            let module = self
+                .device
+                .create_shader_module(&module_info, None)
+                .map_err(|e| Error::Backend(format!("创建 shader module 失败：{e}")))?;
+
+            let stage = vk::PipelineShaderStageCreateInfo::default()
+                .stage(vk::ShaderStageFlags::COMPUTE)
+                .module(module)
+                .name(&entry);
+            let set_layouts = [set_layout];
+            let layout_info = vk::PipelineLayoutCreateInfo::default().set_layouts(&set_layouts);
+            let layout = self
+                .device
+                .create_pipeline_layout(&layout_info, None)
+                .map_err(|e| Error::Backend(format!("创建 pipeline layout 失败：{e}")))?;
+
+            let stages = [stage];
+            let pipeline_info = vk::ComputePipelineCreateInfo::default()
+                .stage(stages[0])
+                .layout(layout);
+            let pipelines = self
+                .device
+                .create_compute_pipelines(vk::PipelineCache::null(), &[pipeline_info], None)
+                .map_err(|(_, e)| Error::Backend(format!("创建 compute pipeline 失败：{e}")))?;
+
+            self.device.destroy_shader_module(module, None);
+
+            let id = inner.next_id;
+            inner.next_id += 1;
+            inner.pipelines.insert(
+                id,
+                Pipeline {
+                    pipeline: pipelines[0],
+                    layout,
+                    set_layout,
+                    bindings,
+                },
+            );
+            Ok(PipelineId(id))
+        }
+    }
+
+    fn dispatch(&self, pipeline: PipelineId, buffers: &[Buffer], groups: [u32; 3]) -> Result<()> {
+        let inner = self.inner.lock().expect("锁被污染");
+        let Some(pipe) = inner.pipelines.get(&pipeline.0) else {
+            return Err(Error::Invalid(format!("未知 pipeline id {}", pipeline.0)));
+        };
+        if buffers.len() as u32 != pipe.bindings {
+            return Err(Error::Invalid(format!(
+                "binding 数不匹配：kernel 需要 {}，传入 {}",
+                pipe.bindings,
+                buffers.len()
+            )));
+        }
+        let (vk_pipeline, vk_layout, vk_set_layout, vk_cmd, vk_desc_pool) = (
+            pipe.pipeline,
+            pipe.layout,
+            pipe.set_layout,
+            inner.cmd_buf,
+            inner.desc_pool,
+        );
+
+        // 收集每个 buffer 的句柄（需要先确认都存在）。
+        let mut vk_buffers = Vec::with_capacity(buffers.len());
+        for b in buffers {
+            let gpu = inner
+                .buffers
+                .get(&b.id.0)
+                .ok_or_else(|| Error::Invalid(format!("未知 buffer id {}", b.id.0)))?;
+            vk_buffers.push(gpu.buffer);
+        }
+
+        // SAFETY: 全部句柄来自本 device；命令缓冲在提交前被重新记录。
+        unsafe {
+            let set_layouts = [vk_set_layout];
+            let alloc = vk::DescriptorSetAllocateInfo::default()
+                .descriptor_pool(vk_desc_pool)
+                .set_layouts(&set_layouts);
+            let sets = self
+                .device
+                .allocate_descriptor_sets(&alloc)
+                .map_err(|e| Error::Backend(format!("分配 descriptor set 失败：{e}")))?;
+            let set = sets[0];
+
+            let infos: Vec<vk::DescriptorBufferInfo> = vk_buffers
+                .iter()
+                .map(|b| {
+                    vk::DescriptorBufferInfo::default()
+                        .buffer(*b)
+                        .offset(0)
+                        .range(vk::WHOLE_SIZE)
+                })
+                .collect();
+            let writes: Vec<vk::WriteDescriptorSet> = (0..vk_buffers.len())
+                .map(|i| {
+                    vk::WriteDescriptorSet::default()
+                        .dst_set(set)
+                        .dst_binding(i as u32)
+                        .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
+                        .buffer_info(&infos[i..i + 1])
+                })
+                .collect();
+            self.device.update_descriptor_sets(&writes, &[]);
+
+            self.device
+                .reset_command_buffer(vk_cmd, vk::CommandBufferResetFlags::empty())
+                .map_err(|e| Error::Backend(format!("重置命令缓冲失败：{e}")))?;
+            let begin = vk::CommandBufferBeginInfo::default();
+            self.device
+                .begin_command_buffer(vk_cmd, &begin)
+                .map_err(|e| Error::Backend(format!("begin_command_buffer 失败：{e}")))?;
+            self.device.cmd_bind_pipeline(vk_cmd, vk::PipelineBindPoint::COMPUTE, vk_pipeline);
+            self.device.cmd_bind_descriptor_sets(
+                vk_cmd,
+                vk::PipelineBindPoint::COMPUTE,
+                vk_layout,
+                0,
+                &[set],
+                &[],
+            );
+            self.device.cmd_dispatch(vk_cmd, groups[0], groups[1], groups[2]);
+
+            // dispatch 后加一道屏障，保证后续 host 读取可见（P0 保守做法）。
+            let barrier = vk::MemoryBarrier::default()
+                .src_access_mask(vk::AccessFlags::SHADER_WRITE)
+                .dst_access_mask(vk::AccessFlags::HOST_READ);
+            self.device.cmd_pipeline_barrier(
+                vk_cmd,
+                vk::PipelineStageFlags::COMPUTE_SHADER,
+                vk::PipelineStageFlags::HOST,
+                vk::DependencyFlags::empty(),
+                &[barrier],
+                &[],
+                &[],
+            );
+            self.device
+                .end_command_buffer(vk_cmd)
+                .map_err(|e| Error::Backend(format!("end_command_buffer 失败：{e}")))?;
+
+            let cmds = [vk_cmd];
+            let submit = vk::SubmitInfo::default().command_buffers(&cmds);
+            let fence_info = vk::FenceCreateInfo::default();
+            let fence = self
+                .device
+                .create_fence(&fence_info, None)
+                .map_err(|e| Error::Backend(format!("创建 fence 失败：{e}")))?;
+            self.device
+                .queue_submit(self.queue, &[submit], fence)
+                .map_err(|e| Error::Backend(format!("queue_submit 失败：{e}")))?;
+            self.device
+                .wait_for_fences(&[fence], true, u64::MAX)
+                .map_err(|e| Error::Backend(format!("等待 fence 失败：{e}")))?;
+            self.device.destroy_fence(fence, None);
+
+            // 归还 descriptor set（池带 FREE_DESCRIPTOR_SET）。
+            let _ = self.device.free_descriptor_sets(vk_desc_pool, &[set]);
+        }
+        Ok(())
+    }
+
+    fn sync(&self) -> Result<()> {
+        // SAFETY: 设备已创建。
+        unsafe { self.device.device_wait_idle() }
+            .map_err(|e| Error::Backend(format!("device_wait_idle 失败：{e}")))
+    }
+}
+
+impl Drop for VulkanDevice {
+    fn drop(&mut self) {
+        // SAFETY: 先等设备空闲，再按创建的反序销毁全部对象。
+        unsafe {
+            let _ = self.device.device_wait_idle();
+            let inner = self.inner.get_mut().expect("锁被污染");
+            for (_, pipe) in inner.pipelines.drain() {
+                self.device.destroy_pipeline(pipe.pipeline, None);
+                self.device.destroy_pipeline_layout(pipe.layout, None);
+            }
+            for (_, layout) in inner.layouts.drain() {
+                self.device.destroy_descriptor_set_layout(layout, None);
+            }
+            for (_, gpu) in inner.buffers.drain() {
+                self.device.destroy_buffer(gpu.buffer, None);
+                self.device.free_memory(gpu.memory, None);
+            }
+            self.device.destroy_descriptor_pool(inner.desc_pool, None);
+            self.device.destroy_command_pool(inner.cmd_pool, None);
+            self.device.destroy_device(None);
+            self.instance.destroy_instance(None);
+        }
+    }
+}
