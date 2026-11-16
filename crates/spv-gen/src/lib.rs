@@ -15,6 +15,8 @@
 //! - 因此要求 `k % 1024 == 0`
 //! - 每 workgroup 256 线程 = 8 个 warp，dispatch 组数为 `ceil(m / 8)`
 
+pub mod rewrite;
+
 use naga::back::spv;
 use naga::valid::{Capabilities, ValidationFlags, Validator};
 use naga::{
