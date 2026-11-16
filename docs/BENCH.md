@@ -2,6 +2,21 @@
 
 > 全部读数：RTX 4060 Ti（FP32 峰值约 22 TFLOPS，显存带宽 288 GB/s）。
 
+## 与 wgpu 同 kernel 对照（2026-11-17）——gpulib 快 11.2%
+
+同一份 `kernels/conv_tiled.wgsl`、同一规模（cin=cout=256、h=w=256、77.3 GFLOP/次）、同一张卡：
+
+| 实现 | 每次 | GFLOPS | 相对 |
+|---|---:|---:|---:|
+| **gpulib（原生 Vulkan / ash）** | **11.41 ms** | **6777** | **1.00×** |
+| wgpu 30（`examples/bench_conv_wgpu.rs`） | 12.69 ms | 6090 | 慢 11.2% |
+
+差异来源：wgpu 需要 wgpu-core / wgpu-hal 的抽象层（资源跟踪、验证、间接派发），gpulib 直接
+构造命令缓冲、自己管理 descriptor 与内存池。
+
+**依赖对比**：gpulib 运行时 18 包（core + ash），wgpu 侧 `cargo tree` 106 包。
+wgpu 只出现在 gpulib 的 `[dev-dependencies]`（对照程序用），不进运行时。
+
 ## 真实负载：CONV_TILED 大尺寸（2026-11-17）
 
 driftnet 的核心卷积（`kernels/conv_tiled.wgsl`，419 行，原样迁移）。
@@ -14,9 +29,9 @@ driftnet 的核心卷积（`kernels/conv_tiled.wgsl`，419 行，原样迁移）
 | 实测 | **11.41 ms/次｜6777 GFLOPS（6.78 TFLOPS）** |
 | 相对 FP32 峰值 | **30.8%** |
 
-计算密度 77.3 GFLOP / 84 MB 流量 ≈ 920 FLOP/byte → 计算密集，不受带宽限制。
+计算密度 77.3 GFLOP / 84 MB ≈ 920 FLOP/byte → 计算密集，不受带宽限制。
 对「tiled + `unpack4x8snorm` 量化权重解包 + 16 个 vec4 累加器」这种非 Tensor Core 的
-f32 卷积，30.8% 属于正常区间（cuDNN 的 f32 conv 通常在 30~50%）。
+f32 卷积，30.8% 属正常区间（cuDNN 的 f32 conv 通常 30~50%）。
 
 **正确性**（同 kernel、最小尺寸）：`conv_tiled` DIFF = 0，最大误差 5.7e-6。
 
@@ -25,8 +40,8 @@ f32 卷积，30.8% 属于正常区间（cuDNN 的 f32 conv 通常在 30~50%）�
 `kernels/fc.wgsl` 原样取自 driftnet，`examples/fc.rs` 用 CPU 参考对照：
 
 - rows=64 cols=96 words=3 batch=2｜不一致 0｜最大误差 1.9e-6
-- 踩坑记录：FC 权重按 batch 共享（`rb = r0 * p.words` 不含 batch 项），
-  最初 CPU 参考按 `[batch][rows][words]` 索引导致恰好一半不一致。
+- 踩坑：FC 权重按 batch 共享（`rb = r0 * p.words` 不含 batch 项），最初 CPU 参考按
+  `[batch][rows][words]` 索引，导致恰好一半不一致。
 
 ## P3（2026-11-17）：批量上传 + HOST_CACHED 修复 —— 循环负载 37.88 → 5.17 ms（7.3×）
 

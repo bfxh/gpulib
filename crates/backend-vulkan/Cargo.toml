@@ -11,3 +11,5 @@ ash = "0.38"
 # 只用于生成阶段：把 WGSL 编译成 SPIR-V 入仓，运行时不依赖 naga。
 [dev-dependencies]
 naga = { version = "29", features = ["wgsl-in", "spv-out"] }
+pollster = "1.0.1"
+wgpu = "30"
