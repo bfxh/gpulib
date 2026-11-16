@@ -16,8 +16,17 @@
 | **prefill**（batch=8） | **3.97×** | 接近数据量比 |
 | **prefill**（batch=32~64） | **4.72×** | 超过数据量比，ALU 优势显现 |
 
-全部用**标准 Vulkan compute + naga** 得到——没有自定义后端、没有 warp shuffle、
-没有 cooperative matrix。
+以上都是 **trit 相对 int8** 的比值。在此之上，还有两项针对 kernel **结构**的
+优化（与精度无关，改的是并行划分）：
+
+| 场景 | 优化 | 结果 |
+|---|---|---:|
+| decode（GEMV） | warp 协作（subgroupAdd） | **4.95×**（616 GB/s） |
+| prefill（GEMM） | split-K S=8 | **2.80×**（2142 GMAC/s） |
+
+第 1~4 级用**标准 Vulkan compute + naga** 得到；第 3.5 级的 warp 协作需要
+`subgroupAdd`，而 WGSL 前端不支持 `enable subgroups`，于是用 `crates/spv-gen`
+直接构造 SPIR-V 生成。
 
 ## 为什么可能更快
 
@@ -158,6 +167,58 @@ batch>1 时多个激活共享同一份权重，复用出现（M=4096 K=4096）�
 
 > 命令：`cargo run --release -p gpulib-vulkan --example bench_gemm_batch`
 
+### 第 4.5 级：prefill 的并行度问题 — split-K 2.80×
+
+第 4 级那个 4.72× 是 trit 相对 int8 的比值。但 GEMM 的**绝对**性能还有很大
+空间：单行版只有 776 GMAC/s。这一级先定位瓶颈，再逐条试方案。
+
+**诊断**：把激活读取换成常量（其余指令流完全相同），batch=64 时从 1.359 ms
+降到 0.648 ms——**43~52% 的时间花在读激活上**，不是 ALU。
+
+于是先后试了四条路，全部为负，且归因一致：
+
+| 方案 | 结果 | 根因 |
+|---|---:|---|
+| shared memory 广播 | 0.62× | 32 KB 把每 SM 占用压到 2~3 个 workgroup |
+| 线程粗化（R=4） | 0.25× | 线程数 ÷4；`acc[]` 动态索引降级 local memory |
+| 寄存器级标量（16 个） | 0.69× | 线程数 ÷4（local memory 已解决，仍慢） |
+| 编译器 pass（u32 域累加） | −1.03% | ALU 本来就不是瓶颈 |
+
+四条都错在同一个方向：**它们都在减少指令数，代价是减少线程数。**
+
+正确的方向是反过来——**提高并行度**。把 K 切成 S 段，`M×S` 个线程并行算部分
+和，最后一趟小 kernel 归约（partial 4~16 MB，约 1% 开销）：
+
+| S | 单行版 | split-K | 提升 | split-K GMAC/s |
+|---:|---:|---:|---:|---:|
+| 1 | 1.423 ms | 1.438 ms | 0.99× | 746 |
+| 2 | 1.414 ms | 0.843 ms | 1.68× | 1273 |
+| 4 | 1.393 ms | 0.798 ms | 1.75× | 1346 |
+| **8** | 1.401 ms | **0.501 ms** | **2.80×** | **2142** |
+| 16 | 1.294 ms | 0.620 ms | 2.09× | 1731 |
+
+**S=8 是峰值**：`M×S = 32768` 线程接近占满 GPU。S=16 回落——归约数据涨到
+16 MB，且每段只剩 8 个 word，循环开销开始占比。
+
+> **一个被推翻的数字**：诊断时把「不读激活」的 1658 GMAC/s 当上限，但 S=8 跑出
+> 了 2142。那个 1658 只是**单行版并行度下**的吞吐，不是硬件上限。所有「上限」
+> 都必须说清是在什么并行度下测的。
+
+这条与第 3.5 级是同一个规律的两个实例：
+
+| 优化 | 并行度变化 | 结果 |
+|---|---|---:|
+| GEMV warp 协作 | 每行 1 → 32 线程（×32） | **4.95×** |
+| GEMM split-K | M → M×8（×8） | **2.80×** |
+| GEMM 寄存器级 | ÷4 | 0.69× |
+| GEMM 线程粗化 | ÷4 | 0.25× |
+
+**在这块卡上（M=4096 这类规模只占 GPU 容量约 6%），并行度是第一决定因素**，
+比 load 条数、ALU、local memory 都重要。
+
+> 命令：`cargo run --release -p gpulib-vulkan --example bench_gemm_diag`
+>              `cargo run --release -p gpulib-vulkan --example bench_splitk`
+
 ## ternary 专用路径（2-popc）没有收益
 
 如果激活也二值化（x ∈ {-1,+1}，故 `xn = ~xp`），通用公式可以代数消项：
@@ -218,6 +279,13 @@ cargo run --release -p gpulib-vulkan --example bench_gemm_batch
 # 4) ternary 专用路径（2-popc）对照：约 1.03×
 cargo run --release -p gpulib-vulkan --example bench_gemv_bin
 cargo run --release -p gpulib-vulkan --example bench_gemm_bin
+
+# 5) warp 协作 GEMV（subgroupAdd，走自研 spv-gen）：4.95×
+cargo run --release -p gpulib-vulkan --example subgroup_gemv
+
+# 6) GEMM 并行度诊断 + split-K 曲线：峰值 2.80×
+cargo run --release -p gpulib-vulkan --example bench_gemm_diag
+cargo run --release -p gpulib-vulkan --example bench_splitk
 ```
 
 全部 73 项正确性测试（含交错布局回归测试）：
@@ -232,8 +300,10 @@ cargo test --release
    （尤其激活的稀疏性），端到端数字会低于这里。
 2. **三值权重需要训练**。不是把已有 fp16 模型量化就行——BitNet 类方法要从头训练或
    做 QAT。本项目只验证「推理侧硬件效率」，不涉及训练。
-3. **未使用自定义后端**。当前受 naga 限制：`enable subgroups` 不可用、
-   cooperative matrix 只支持 16×16。自研 SPIR-V 后端可能进一步提升。
+3. **部分 kernel 用了自研 SPIR-V 后端**。第 3.5 级的 warp 协作依赖 `subgroupAdd`，
+   而 WGSL 前端不支持 `enable subgroups`，所以由 `crates/spv-gen` 直接构造 naga
+   IR 生成 SPIR-V（绕开前端）。其余 kernel 仍是标准 WGSL + naga。cooperative
+   matrix 仍只支持 16×16，未使用。
 4. **单卡单尺寸**。M=4096 K=4096 是中等规模；更大/更小的形状可能表现不同。
 5. **批处理不等于异步流水线**。第 2.5 级的 4.3~4.6× 来自「N 次累积、一次提交」，
    末尾仍要等待完成；真正的异步（CPU 与 GPU 重叠、多帧流水）可能更高，本仓库未测。
@@ -296,6 +366,7 @@ FP16/INT8 逐元素布局——**2-bit 位平面无法表达**。同尺寸（N=K
 | 文档 | 内容 |
 |---|---|
 | `docs/BENCH.md` | 全部性能读数（含 11 项正结果、9 项负结果） |
+| `crates/spv-gen` | 自研 SPIR-V 层：读写 / def-use / 类型 / 控制流 / 改写 / 自动 pass |
 | `docs/NPU-NOTES.md` | NPU 实测：为什么图级加速器拿不到三进制收益 |
 | `docs/MEMORY-REUSE.md` | 复用范围分析（thread/warp/block/grid） |
 | `docs/TRIT-DRIVER.md` | 三进制驱动栈方案（对比 gpu-unlock） |
