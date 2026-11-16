@@ -2,6 +2,9 @@
 
 > 2026-11-17 · RTX 4060 Ti · Windows · `ash 0.38`（Vulkan 1.3.281）· 驱动 616.92
 > 全部数字可用仓库内示例复现，命令见文末。
+>
+> **修订（2026-11-17）**：修复了交错布局的正确性缺陷（负项恒为 0），所有受影响的
+> 数字已重测。详见文末「交错布局的正确性修复」。
 
 ## 一句话结论
 
@@ -9,9 +12,9 @@
 
 | 场景 | 加速比 | 说明 |
 |---|---:|---|
-| **decode**（batch=1） | **2.28×** | 带宽受限，权重无复用 |
-| **prefill**（batch=8） | **4.22×** | 达到数据量比 |
-| **prefill**（batch=32~64） | **5.23×** | 超过数据量比，ALU 优势显现 |
+| **decode**（batch=1） | **2.14×** | 带宽受限，权重无复用 |
+| **prefill**（batch=8） | **3.97×** | 接近数据量比 |
+| **prefill**（batch=32~64） | **4.72×** | 超过数据量比，ALU 优势显现 |
 
 全部用**标准 Vulkan compute + naga** 得到——没有自定义后端、没有 warp shuffle、
 没有 cooperative matrix。
@@ -27,39 +30,44 @@
 Σ w_i · x_i = popc(wp & xp) + popc(wn & xn) − popc(wp & xn) − popc(wn & xp)
 ```
 
+> 上式中 `wp`/`xn` 必须是**完整 32 位位图**（双数组布局）。若 pos/neg 交错进同一
+> word，两个负项要先移位对齐（`xn << 1`、`xp >> 1`），否则恒为 0——见文末。
+
 `popc` 一条指令处理 **32 个 trit**，而 int8 的 `dp4a` 只有 **4 路**——这是 8 倍的
 指令效率差，在算力受限时额外叠加收益。
 
 ## 证据链（四级，逐级引入真实复杂度）
 
-### 第 1 级：纯带宽上界 — 6.69×
+### 第 1 级：纯带宽上界 — 6.86×
 
 只做「读 + 归约」，不引入激活与累加。同样 6710 万参数：
 
 | 路径 | 数据量 | 耗时 | 带宽 |
 |---|---:|---:|---:|
-| int8（8 bit/参数） | 67.1 MB | 0.607 ms | 110.5 GB/s |
-| **trit（2 bit/参数）** | **16.8 MB** | **0.091 ms** | **185.0 GB/s** |
+| int8（8 bit/参数） | 67.1 MB | 0.598 ms | 112.3 GB/s |
+| **trit（2 bit/参数）** | **16.8 MB** | **0.087 ms** | **192.6 GB/s** |
 
-数据量比 4.00×，时间比 **6.69×**（超过数据量比，因为 int8 的解包 ALU 更重）。
+数据量比 4.00×，时间比 **6.86×**（超过数据量比，因为 int8 的解包 ALU 更重）。
 
 > 命令：`cargo run --release -p gpulib-vulkan --example bench_trit_bw`
 
-### 第 2 级：完整 GEMV — 2.28×
+### 第 2 级：完整 GEMV — 2.14×
 
 引入激活读取、乘加、输出写回（`y = W·x`，M=4096 K=4096）：
 
 | 路径 | 权重 | 耗时 | 带宽 | 相对 int8 |
 |---|---:|---:|---:|---:|
-| int8 | 16.8 MB | 0.215 ms | 78.1 GB/s | 1.00× |
-| trit 双数组 | 4.2 MB | 0.098 ms | 42.7 GB/s | 2.19× |
-| **trit 交错** | **4.2 MB** | **0.094 ms** | **44.6 GB/s** | **2.28×** |
+| int8 | 16.8 MB | 0.216 ms | 77.6 GB/s | 1.00× |
+| **trit 双数组** | **4.2 MB** | **0.099 ms** | **42.5 GB/s** | **2.19×** |
+| trit 交错 | 4.2 MB | 0.101 ms | 41.5 GB/s | 2.14× |
+| trit swizzle | 4.2 MB | 0.109 ms | 38.6 GB/s | 1.99× |
+| trit tiling | 4.2 MB | 0.143 ms | 29.2 GB/s | 1.51× |
 
 比第 1 级大幅缩水——因为 GEMV 每线程读一整行权重（1 KB），相邻线程地址跨 1 KB，
 **不 coalesced**。
 
-**关键优化：交错存储**。把 pos/neg 从两个数组合进一个 word（每 word 16 个 trit，
-偶数位 pos、奇数位 neg），时间从 1.81× 提升到 2.28×。
+**修复后的结论变化**：双数组（2.19×）反超交错（2.14×）。交错省下的是 warp 内
+合并收益，代价是每 word 两条移位指令；在带宽受限的 GEMV 里，这笔交换并不划算。
 
 > 命令：`cargo run --release -p gpulib-vulkan --example bench_gemv`
 
@@ -67,32 +75,63 @@
 
 | 方案 | 结果 | 原因 |
 |---|---:|---|
-| 访存 swizzle（32 行一组转置） | 2.09× ❌ | 改善 warp 内合并，但破坏**线程内局部性**；权重 4.2 MB 全在 L2，顺序预取更值钱 |
-| workgroup tiling（32 KB 共享内存） | 1.57× ❌ | **GEMV 里每个权重只被用一次**——复用前提不成立，只是多一次拷贝 + 16 次 barrier |
+| 访存 swizzle（32 行一组转置） | 1.99× ❌ | 改善 warp 内合并，但破坏**线程内局部性**；权重 4.2 MB 全在 L2，顺序预取更值钱 |
+| workgroup tiling（32 KB 共享内存） | 1.51× ❌ | **GEMV 里每个权重只被用一次**——复用前提不成立，只是多一次拷贝 + 16 次 barrier |
 
 这两个负结果说明了同一件事：**GEMV 没有复用可挖**，改访存布局无效。
 
-### 第 4 级：prefill（batch>1）— 5.23×
+### 第 4 级：prefill（batch>1）— 4.72×
 
 batch>1 时多个激活共享同一份权重，复用出现（M=4096 K=4096）：
 
 | batch | int8 | trit | 时间比 | trit 每输出 |
 |---:|---:|---:|---:|---:|
-| 1 | 0.293~0.314 ms | 0.104~0.112 ms | 2.67~2.85× | 25~27 ns |
-| 8 | 0.960~0.998 ms | 0.228~0.233 ms | 4.22~4.29× | 6.9~7.1 ns |
-| 16 | 1.777 ms | 0.378 ms | 4.71× | 5.8 ns |
-| 32 | 3.271~3.296 ms | 0.630~0.646 ms | 5.07~5.19× | 4.8~4.9 ns |
-| **64** | **6.669~6.716 ms** | **1.273~1.283 ms** | **5.23~5.26×** | **4.9 ns** |
+| 1 | 0.325 ms | 0.107 ms | 3.02× | 26.2 ns |
+| 8 | 0.978 ms | 0.246 ms | 3.97× | 7.5 ns |
+| 16 | 1.756 ms | 0.403 ms | 4.36× | 6.1 ns |
+| 32 | 3.326 ms | 0.713 ms | 4.66× | 5.4 ns |
+| **64** | **6.698 ms** | **1.419 ms** | **4.72×** | **5.4 ns** |
 
 **超过数据量比（4.00×）**，因为权重 4× 复用 + `popc` 的 8 倍指令效率叠加。
 
 每输出成本：
-- int8：71~77 → 25.4 ns（2.8×，纯复用）
-- trit：25~27 → **4.9 ns**（5.2×，复用 + ALU）
+- int8：79 → 26 ns（3.0×，纯复用）
+- trit：26 → **5.4 ns**（4.8×，复用 + ALU）
 
-**饱和点**：batch=32 → 64 时 5.19× → 5.23×，不再提升。
+**饱和点**：batch=32 → 64 时 4.66× → 4.72×，不再提升。
 
 > 命令：`cargo run --release -p gpulib-vulkan --example bench_gemm_batch`
+
+## ternary 专用路径（2-popc）没有收益
+
+如果激活也二值化（x ∈ {-1,+1}，故 `xn = ~xp`），通用公式可以代数消项：
+
+```
+|wp&~xp| = |wp| − |wp&xp|
+|wn&~xp| = |wn| − |wn&xp|
+
+Σ = 2·(popc(wp&xp) − popc(wn&xp)) + |wn| − |wp|
+```
+
+`|wp|`、`|wn|` 是每行常量，可预计算。每 word 的 `popc` 从 **4 次降到 2 次**。
+这是 Platinum 所说的「ternary 专用路径」——省掉的两次来自「激活无 0」这一额外
+约束，而不是权重位宽。
+
+实测（M=K=4096，权重 4.2 MB）：
+
+| 场景 | 通用 4-popc | 专用 2-popc | 加速比 |
+|---|---:|---:|---:|
+| GEMV batch=1 | 0.097 ms | 0.095 ms | 1.02× |
+| GEMM batch=8 | 0.244 ms | 0.235 ms | 1.04× |
+| GEMM batch=32 | 0.722 ms | 0.704 ms | 1.03× |
+| GEMM batch=64 | 1.466 ms | 1.419 ms | 1.03× |
+
+**结论：ALU 减半买不到东西。** GEMV 里 90 µs 的固定派发开销压死一切——权重缩到
+0.3 MB（本应全在 L2、理论 1.6 µs）仍是 0.093 ms。GEMM 里瓶颈在带宽与调度。
+ALU 从来不是本机的瓶颈，所以第二次 popc 的节省无处兑现。
+
+> 命令：`cargo run --release -p gpulib-vulkan --example bench_gemv_bin`
+>              `cargo run --release -p gpulib-vulkan --example bench_gemm_bin`
 
 ## 为什么 batch>1 是关键
 
@@ -103,25 +142,29 @@ batch>1 时多个激活共享同一份权重，复用出现（M=4096 K=4096）�
 | 复用机会 | 无 | 有 |
 | 访存优化 | 无效（两个负结果） | 有效 |
 
-这对应 LLM 推理的两个阶段：**decode 是带宽受限**（24.6 场景 2.28×），
-**prefill 是算力受限**（5.23×）。
+这对应 LLM 推理的两个阶段：**decode 是带宽受限**（2.14×），
+**prefill 是算力受限**（4.72×）。
 
-## 复现（三条命令）
+## 复现
 
 ```bash
 cd gpulib
 
-# 1) 纯带宽上界：6.69×
+# 1) 纯带宽上界：6.86×
 cargo run --release -p gpulib-vulkan --example bench_trit_bw
 
-# 2) 完整 GEMV：2.28×
+# 2) 完整 GEMV：2.19× 双数组 / 2.14× 交错
 cargo run --release -p gpulib-vulkan --example bench_gemv
 
-# 3) prefill batch 曲线：最高 5.23×
+# 3) prefill batch 曲线：最高 4.72×
 cargo run --release -p gpulib-vulkan --example bench_gemm_batch
+
+# 4) ternary 专用路径（2-popc）对照：约 1.03×
+cargo run --release -p gpulib-vulkan --example bench_gemv_bin
+cargo run --release -p gpulib-vulkan --example bench_gemm_bin
 ```
 
-全部 71 项正确性测试：
+全部 73 项正确性测试（含交错布局回归测试）：
 
 ```bash
 cargo test --release
@@ -137,6 +180,32 @@ cargo test --release
    cooperative matrix 只支持 16×16。自研 SPIR-V 后端可能进一步提升。
 4. **单卡单尺寸**。M=4096 K=4096 是中等规模；更大/更小的形状可能表现不同。
 
+## 交错布局的正确性修复（2026-11-17）
+
+交错布局把 pos/neg 塞进同一个 word（`POS_MASK = 0xAAAA_AAAA` = bit 2i+1，
+`NEG_MASK = 0x5555_5555` = bit 2i）。两个掩码不相交，所以直接写
+
+```wgsl
+acc += popc(wp & xp) + popc(wn & xn) - popc(wp & xn) - popc(wn & xp);
+```
+
+时，`wp & xn` 与 `wn & xp` **恒为 0**，两个负项永久失效。正确写法必须先把 neg
+位平面对齐到 pos 位：
+
+```wgsl
+- popc(wp & (xn << 1u)) - popc(wn & (xp >> 1u))
+```
+
+**为什么长期没被发现**：基准里的权重与激活都填 `0xAAAA_AAAA`（全 +1），此时
+`wn`、`xn` 恒为 0，错误项恰好消失，结果看起来正确。最小反例「权重全 +1 × 激活
+全 -1」在修复前给出 0，期望 -32。
+
+影响 4 个 kernel：`gemv_trit_iw`、`gemv_trit_sw`、`gemv_trit_tile`、
+`gemm_trit_batch`。修复后上表所有数字已重测，代价是每 word 两条移位指令
+（交错 2.28× → 2.14×，prefill 5.23× → 4.72×）。
+
+回归测试：`crates/backend-vulkan/tests/trit_layout.rs`。
+
 ## 为什么不用 NPU（2026-11 实测）
 
 本机另有一块 Intel AI Boost（NPU 3720：INT8 13.11 TOPS、FP16 6.55 TOPS）。
@@ -150,7 +219,7 @@ FP16/INT8 逐元素布局——**2-bit 位平面无法表达**。同尺寸（N=K
 | NPU / 三进制 | 1.599 ms | 2.156 ms | 7.104 ms |
 | NPU / 随机 int8 | 1.862 ms | 2.622 ms | 9.493 ms |
 | iGPU / 三进制 | 1.389 ms | 1.949 ms | 4.205 ms |
-| **4060 Ti / trit 位平面** | **0.094 ms** | **1.273 ms** | — |
+| **4060 Ti / trit 位平面** | **0.101 ms** | **1.419 ms** | — |
 
 两点值得记下：
 

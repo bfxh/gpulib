@@ -38,8 +38,8 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         acc = acc
             + i32(countOneBits(wp & xp))
             + i32(countOneBits(wn & xn))
-            - i32(countOneBits(wp & xn))
-            - i32(countOneBits(wn & xp));
+            - i32(countOneBits(wp & (xn << 1u)))
+            - i32(countOneBits(wn & (xp >> 1u)));
     }
     y[m] = acc;
 }
