@@ -11,6 +11,7 @@ use std::time::Instant;
 
 const GEMV_I8_SPV: &[u8] = include_bytes!("../../../kernels/gemv_i8.spv");
 const GEMV_TRIT_SPV: &[u8] = include_bytes!("../../../kernels/gemv_trit.spv");
+const GEMV_TRIT_IW_SPV: &[u8] = include_bytes!("../../../kernels/gemv_trit_iw.spv");
 
 fn spv_words(bytes: &[u8]) -> Vec<u32> {
     bytes
@@ -138,9 +139,44 @@ fn main() {
         dev.sync().expect("同步");
     });
 
+    // ---------------- 交错存储版（pos/neg 同 word）----------------
+    let iw_words = params / 16; // 每 word 16 个 trit
+    let iw_bytes = iw_words * 4;
+    // 交错编码：偶数位 = pos，奇数位 = neg。0xAA.. 表示偶数位为 1（每个 trit = +1）。
+    let wiw = vec![0xAAAA_AAAAu32; iw_words];
+    let raw_iw: Vec<u8> = wiw.iter().flat_map(|x| x.to_le_bytes()).collect();
+    let b_wiw = dev.create_buffer(iw_bytes).expect("分配交错权重");
+    dev.upload(b_wiw, &raw_iw).expect("上传交错权重");
+    let xiw = vec![0xAAAA_AAAAu32; k / 16];
+    let raw_xiw: Vec<u8> = xiw.iter().flat_map(|x| x.to_le_bytes()).collect();
+    let b_xiw = dev.create_buffer((k / 16) * 4).expect("分配交错 x");
+    dev.upload(b_xiw, &raw_xiw).expect("上传交错 x");
+    let b_y_iw = dev.create_buffer(m * 4).expect("分配 y");
+    let b_p_iw = params_buf(&dev, m as u32, k as u32);
+
+    let iw_pipe = dev
+        .compile(&Kernel {
+            source: KernelSource::SpirV(spv_words(GEMV_TRIT_IW_SPV)),
+            entry: "main".to_string(),
+            workgroup: [256, 1, 1],
+            bindings: vec![
+                BindingKind::Storage,
+                BindingKind::Storage,
+                BindingKind::Storage,
+                BindingKind::Uniform,
+            ],
+        })
+        .expect("编译 gemv_trit_iw");
+    let t_iw = bench(10, || {
+        dev.dispatch(iw_pipe, &[b_wiw, b_xiw, b_y_iw, b_p_iw], groups_i8)
+            .expect("派发交错版");
+        dev.sync().expect("同步");
+    });
+
     // ---------------- 报告 ----------------
     let bw_i8 = i8_bytes as f64 / t_i8 / 1e9;
     let bw_trit = trit_bytes as f64 / t_trit / 1e9;
+    let bw_iw = iw_bytes as f64 / t_iw / 1e9;
 
     println!(
         "\nGEMV M={m} K={k}（{} 万次乘加，batch=1）",
@@ -153,15 +189,21 @@ fn main() {
         bw_i8
     );
     println!(
-        "  trit（权重 {:>5.1} MB）：{:>7.3} ms｜{:>6.1} GB/s",
+        "  trit 双数组（{:>5.1} MB）：{:>7.3} ms｜{:>6.1} GB/s",
         trit_bytes as f64 / 1e6,
         t_trit * 1e3,
         bw_trit
     );
     println!(
-        "\n  权重数据量比 {:.2}×｜端到端时间比 {:.2}×",
-        i8_bytes as f64 / trit_bytes as f64,
-        t_i8 / t_trit
+        "  trit 交错（{:>5.1} MB）：{:>7.3} ms｜{:>6.1} GB/s",
+        iw_bytes as f64 / 1e6,
+        t_iw * 1e3,
+        bw_iw
     );
-    println!("  这是完整 GEMV（含激活读取、乘加、输出写回），不是只读微基准。");
+    println!(
+        "\n  数据量比 {:.2}×｜int8→双数组 {:.2}×｜int8→交错 {:.2}×",
+        i8_bytes as f64 / trit_bytes as f64,
+        t_i8 / t_trit,
+        t_i8 / t_iw
+    );
 }
