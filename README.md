@@ -1,0 +1,136 @@
+# gpulib
+
+自研的跨平台 GPU **计算**库——替代 wgpu 的探索。compute-only，薄抽象层 + 多原生后端。
+
+> 目前只实现了 Vulkan 后端（Windows / Linux 全厂商）。Metal（macOS）与 CANN（昇腾）
+> 留了接口，尚未实现。详见文末「后续路线」。
+
+## 为什么
+
+wgpu 的四个问题，以及本库对应的做法：
+
+| wgpu 的问题 | 本库的做法 |
+|---|---|
+| 构建/依赖重（wgpu-core + hal + naga + 验证层） | 只绑一个原生 API 绑定 crate（`ash`），不引入 wgpu 栈 |
+| 驱动/硬件兼容差（单一后端硬扛所有厂商） | 多后端设计：Vulkan 覆盖 Win/Linux，Metal 覆盖 macOS，CANN 覆盖昇腾 |
+| 性能被抽象层压平 | 直接构造命令缓冲；同 kernel 实测比 wgpu 快 **11.2%** |
+| API 难用、调优不透明 | 面向 compute 的薄 API：`Buffer` + `Kernel` + `Dispatch`，无图形概念 |
+
+**当前读数**：依赖 **18 包**（wgpu 侧 106 包）；同 `conv_tiled.wgsl` 同规模，
+gpulib **6777 GFLOPS** vs wgpu **6090 GFLOPS**（同张 4060 Ti）。
+
+## 快速开始
+
+```bash
+cd /d/KF/gpulib
+
+# 真实负载：driftnet 的三值全连接层（CPU 参考对照）
+cargo run --release -p gpulib-vulkan --example fc
+
+# 真实负载：driftnet 的核心卷积（419 行 WGSL，原样迁移）
+cargo run --release -p gpulib-vulkan --example conv_tiled
+
+# 四条数据路径
+cargo run --release -p gpulib-vulkan --example vector_add   # f32
+cargo run --release -p gpulib-vulkan --example trit_dot     # 三值 → popcount
+cargo run --release -p gpulib-vulkan --example bit_hamming  # 纯二进制 1 bit/元素
+cargo run --release -p gpulib-vulkan --example int8_dot     # int8 dp4a
+
+# 性能与对照
+cargo run --release -p gpulib-vulkan --example bench_conv        # 6777 GFLOPS
+cargo run --release -p gpulib-vulkan --example bench_conv_wgpu   # 同 kernel 的 wgpu 对照
+cargo run --release -p gpulib-vulkan --example bench_conv_quant  # 端到端：量化回读 -67.3%
+```
+
+## 架构
+
+```text
++------------------------------------------------------+
+|  examples/：验收与基准（每个 kernel 都有 CPU 参考对照）   |
++------------------------------------------------------+
+|  kernels/：*.wgsl + 预编译 *.spv（naga 只在生成阶段用）  |
++------------------------------------------------------+
+|  crates/core：Device / Buffer / Kernel / Pipeline      |
+|               （trait 定义，仅依赖 bytemuck + thiserror）|
++------------------------------------------------------+
+|  crates/backend-vulkan：ash 0.38 实现                   |
++------------------------------------------------------+
+```
+
+**关键取舍：不做跨后端着色器翻译。** 每个后端写自己的 kernel（Vulkan = WGSL → SPIR-V，
+Metal = MSL，昇腾 = AscendC）。wgpu 的 naga 跨编译路线是它最重、特性最受限的根源。
+
+## 库 API
+
+`crates/core/src/lib.rs`：
+
+| 方法 | 说明 |
+|---|---|
+| `create_buffer(len)` / `destroy_buffer(buf)` | 显式生命周期（常驻语义，不会自动回收） |
+| `upload(buf, &[u8])` / `upload_many(&[(buf, &[u8])])` | 单条 / 批量上传（批量合并成一次提交） |
+| `download(buf) -> Vec<u8>` | 回读（多线程 memcpy） |
+| `compile(&Kernel) -> PipelineId` | 编译内核（按 `bindings` 类型建 descriptor layout） |
+| `dispatch(pipeline, &[buffers], groups)` | 累积命令（`sync` 时统一提交） |
+| `sync()` | 提交并等待 |
+| **`download_q8(buf, scale) -> Vec<i8>`** | **内置量化：回读量 1/4，-87% 回读时间** |
+| `upload_q8(buf, &[i8], scale)` | 对称接口（当前实现有负结果，见下） |
+
+`BindingKind::Storage` / `Uniform` 两种绑定。
+
+## 能力清单（全部有 CPU 参考对照）
+
+| kernel | 内容 | 验收 |
+|---|---|---|
+| `vector_add` | f32 elementwise | DIFF = 0，16 M 档 253.7 GB/s（理论 88.1%） |
+| `trit_dot` | 三值点积 → `popc` 四象限 | CPU 109 = GPU 109 |
+| `bit_hamming` | 纯二进制 1 bit/元素 | CPU 65450 = GPU 65450 |
+| `int8_dot` | 硬件 `dot4I8Packed` | CPU 839303 = GPU 839303 |
+| **`fc`** | **driftnet 三值全连接层（原样迁移）** | **DIFF = 0，误差 1.9e-6** |
+| **`conv_tiled`** | **driftnet 核心卷积 419 行（tile + 2x 上采样融合）** | **DIFF = 0，误差 5.7e-6** |
+| `quantize_q8` / `dequantize_q8` | f32 ↔ int8 量化 | 误差 ≤ scale/2 |
+
+性能摘要：`vector_add` 16 M 档达理论带宽 88.1%；`conv_tiled` 大尺寸 **6777 GFLOPS**
+（FP32 峰值 30.8%，计算密度 920 FLOP/byte，属正常区间）；端到端 conv+量化回读
+**15.94 ms**（原 48.78 ms，**-67.3%**）。
+
+完整读数见 [`docs/BENCH.md`](docs/BENCH.md)。
+
+## 负结果（写下来是为了不再重走）
+
+| 尝试 | 结果 | 教训 |
+|---|---|---|
+| staging 用 `HOST_VISIBLE`（系统内存） | 带宽只有 9.5 GB/s | 计算 buffer 必须 `DEVICE_LOCAL`，传输走 staging |
+| staging 缺 `HOST_CACHED` | 回读 4 MB 要 33 ms | `HOST_VISIBLE\|HOST_COHERENT` 不等于 CPU 读写都快 |
+| 假设 staging 落在 reBAR 显存 | 排除 `DEVICE_LOCAL` 后无改善 | 归因错了，真因是 `HOST_CACHED` |
+| 持久映射（只 map 一次） | 回读 44.43 → 46.73 ms | map/unmap 不是瓶颈 |
+| 分块流水线（双 cmd buffer + 双 fence） | 回读只 -7%，多 150 行 | 收益不足，已回退 |
+| `upload_q8`（int8 上传 + GPU 反量化） | 4 MB **+64.8%**，64 MB **+37.6%** | 反量化 kernel 的 dispatch+sync 开销盖过传输节省 |
+| `FC` 的 CPU 参考按 `[batch][rows][words]` 索引 | 恰好一半不一致 | FC 权重按 batch 共享（`rb = r0 * p.words`） |
+| 用 `sed` 提取 kernel 时截到 `out[base+7u]` 之前 | WGSL 解析失败 | 提取范围要包含函数闭合括号 |
+
+## 后续路线
+
+1. **Metal 后端**（macOS）——`metal` crate + MSL，跑通 P0 验收集
+2. **CANN 后端**（华为昇腾）——需 Atlas 卡 + CANN SDK，本机无法验证，只能先留接口
+3. **更多 kernel 迁移**——`CONV_TILED` 变体、SWD、上采样
+4. **异步 dispatch**——`upload_q8` 的负结果说明同步 sync 太贵；若 dispatch 可等，kernel 开销能藏进其他计算
+
+## 目录结构
+
+```text
+gpulib/
+├── Cargo.toml            workspace
+├── crates/
+│   ├── core/             Device/Buffer/Kernel/Pipeline trait（18 包依赖）
+│   └── backend-vulkan/   ash 实现 + examples（验收与基准）
+├── kernels/              *.wgsl 源 + *.spv 预编译产物
+└── docs/
+    ├── DESIGN.md         架构、后端矩阵、分阶段路线
+    └── BENCH.md          全部性能读数与负结果
+```
+
+## 相关
+
+- `driftnet/crates/driftnet/src/gpu.rs`——本库的需求来源（wgpu 版实现）
+- `driftnet/crates/trit-grad/src/gpu/tern_resident.rs`——「常驻显存、不再上传/读回」的思路来源
+- `driftnet/crates/driftnet/src/dp4a.rs`——int8 `dot4I8Packed` 布局来源
