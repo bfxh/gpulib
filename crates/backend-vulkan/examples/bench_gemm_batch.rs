@@ -95,7 +95,7 @@ fn main() {
     println!("\nGEMM M={m} K={k}（权重 {} MB / {} MB）", i8_bytes / 1_000_000, trit_bytes / 1_000_000);
     println!("  batch | int8 时间 | trit 时间 | 时间比 | int8 每输出 | trit 每输出");
 
-    for &batch in &[1usize, 2, 4, 8] {
+    for &batch in &[1usize, 8, 16, 32, 64] {
         // ---------- int8 ----------
         let x_i8 = vec![1.0f32; batch * k];
         let raw_xi: Vec<u8> = x_i8.iter().flat_map(|v| v.to_le_bytes()).collect();

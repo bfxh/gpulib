@@ -21,7 +21,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     }
     let words = p.k / 4u;
     let base = m * words;
-    var acc: array<f32, 8>;
+    var acc: array<f32, 64>;
 
     for (var wi = 0u; wi < words; wi = wi + 1u) {
         let word = bitcast<i32>(w[base + wi]);

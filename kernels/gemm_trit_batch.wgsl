@@ -26,7 +26,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     }
     let words = p.k / 16u;
     let base = m * words;
-    var acc: array<i32, 8>;
+    var acc: array<i32, 64>;
 
     for (var wi = 0u; wi < words; wi = wi + 1u) {
         // 权重只读一次
