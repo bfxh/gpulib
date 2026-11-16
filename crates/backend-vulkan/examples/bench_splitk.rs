@@ -157,14 +157,14 @@ fn main() {
     println!("\n  S  | batch | 单行版    | split-K   | 提升   | split-K GMAC/s");
     println!("  ---|-------|-----------|-----------|--------|---------------");
 
-    for &s in &[1usize, 2, 4, 8, 16] {
+    for &s in &[8usize, 16, 32, 64] {
         for &batch in &[64usize] {
             let x = vec![0xAAAA_AAAAu32; batch * words];
             let b_x = dev.create_buffer(batch * words * 4).expect("x");
             dev.upload(b_x, &u32s_bytes(&x)).expect("上传 x");
             let b_y = dev.create_buffer(m * batch * 4).expect("y");
             // partial 按最大 S 分配，避免反复创建
-            let b_part = dev.create_buffer(m * batch * 16 * 4).expect("partial");
+            let b_part = dev.create_buffer(m * batch * 64 * 4).expect("partial");
             let b_p = params_buf(&dev, m as u32, k as u32, batch as u32, s as u32);
 
             let g_full = [(m as u32).div_ceil(256), 1, 1];
