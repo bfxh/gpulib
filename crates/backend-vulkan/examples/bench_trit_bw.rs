@@ -116,6 +116,20 @@ fn main() {
         dev.sync().expect("同步");
     });
 
+    // 批处理口径：摊掉约 60 µs 的提交开销后的真实带宽
+    let bn = 32usize;
+    let t_trit_batch = bench(10, || {
+        for _ in 0..bn {
+            dev.dispatch(
+                trit_pipe,
+                &[b_pos, b_neg, b_trit_out, b_trit_p],
+                groups_trit,
+            )
+            .expect("派发 trit");
+        }
+        dev.sync().expect("同步");
+    }) / bn as f64;
+
     // ---------------- 报告 ----------------
     let bw_i8 = i8_bytes as f64 / t_i8 / 1e9;
     let bw_trit = trit_bytes as f64 / t_trit / 1e9;
@@ -132,6 +146,11 @@ fn main() {
         trit_bytes as f64 / 1e6,
         t_trit * 1e3,
         bw_trit
+    );
+    println!(
+        "  trit 批处理口径（N={bn}）：{:>7.3} ms｜{:>6.1} GB/s",
+        t_trit_batch * 1e3,
+        trit_bytes as f64 / t_trit_batch / 1e9
     );
     println!(
         "\n  数据量比 {:.2}×｜时间比 {:.2}×",
