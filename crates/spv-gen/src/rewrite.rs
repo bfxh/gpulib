@@ -97,3 +97,59 @@ pub fn set_workgroup_size(module: &mut Module, size: [u32; 3]) -> Vec<[u32; 3]> 
 pub fn workgroup_size(module: &Module) -> Option<[u32; 3]> {
     module.entry_points.first().map(|ep| ep.workgroup_size)
 }
+
+/// 直接在 SPIR-V 字节层面改 workgroup size（`OpExecutionMode LocalSize`）。
+///
+/// 为什么需要它：完整走 `spv-in → spv-out` 往返会膨胀——实测每往返一次
+/// `globals` +1、`functions` +3（naga 对 `OpGroupNonUniformIAdd` 的物化不是
+/// 幂等的），SPIR-V 从 918 字线性涨到 1468 字。而改 workgroup size 在 SPIR-V
+/// 里只是 `OpExecutionMode ... LocalSize x y z` 三个立即数，根本不需要重建
+/// 整个 module。
+///
+/// 找不到 `LocalSize` 时原样返回。
+pub fn set_workgroup_size_bytes(bytes: &[u8], size: [u32; 3]) -> Vec<u8> {
+    const OP_EXECUTION_MODE: u32 = 16;
+    const MODE_LOCAL_SIZE: u32 = 17;
+
+    let mut words: Vec<u32> = bytes
+        .chunks_exact(4)
+        .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+        .collect();
+
+    // 前 5 个字是 SPIR-V 头：magic / version / generator / bound / schema
+    let mut i = 5usize;
+    while i < words.len() {
+        let wc = (words[i] >> 16) as usize;
+        let op = words[i] & 0xFFFF;
+        // OpExecutionMode: [instr, entry, mode, x, y, z]
+        if op == OP_EXECUTION_MODE && wc >= 6 && words[i + 2] == MODE_LOCAL_SIZE {
+            words[i + 3] = size[0];
+            words[i + 4] = size[1];
+            words[i + 5] = size[2];
+        }
+        i += if wc == 0 { 1 } else { wc };
+    }
+
+    words.iter().flat_map(|w| w.to_le_bytes()).collect()
+}
+
+/// 从字节流里读 workgroup size（不解析整个 module）。
+pub fn workgroup_size_bytes(bytes: &[u8]) -> Option<[u32; 3]> {
+    const OP_EXECUTION_MODE: u32 = 16;
+    const MODE_LOCAL_SIZE: u32 = 17;
+
+    let words: Vec<u32> = bytes
+        .chunks_exact(4)
+        .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+        .collect();
+    let mut i = 5usize;
+    while i < words.len() {
+        let wc = (words[i] >> 16) as usize;
+        let op = words[i] & 0xFFFF;
+        if op == OP_EXECUTION_MODE && wc >= 6 && words[i + 2] == MODE_LOCAL_SIZE {
+            return Some([words[i + 3], words[i + 4], words[i + 5]]);
+        }
+        i += if wc == 0 { 1 } else { wc };
+    }
+    None
+}

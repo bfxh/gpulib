@@ -1,6 +1,9 @@
 //! 改写管线的往返测试：生成 → 写出 → 读入 → 分析 → 改写 → 再写出。
 
-use gpulib_spv_gen::rewrite::{analyze, read_spirv, set_workgroup_size, workgroup_size, write_spirv};
+use gpulib_spv_gen::rewrite::{
+    analyze, read_spirv, set_workgroup_size, set_workgroup_size_bytes, workgroup_size,
+    workgroup_size_bytes, write_spirv,
+};
 use gpulib_spv_gen::{build_trit_gemv_warp, GemvMode};
 
 fn to_bytes(words: &[u32]) -> Vec<u8> {
@@ -63,4 +66,24 @@ fn readonly_mode_has_fewer_popcounts() {
     println!("Full: {full:?}\nReadOnly: {ro:?}");
     assert_eq!(full.popcount, 16);
     assert_eq!(ro.popcount, 8, "只读变体每 word 2 次 popc");
+}
+
+#[test]
+fn byte_rewrite_does_not_inflate() {
+    let spv = build_trit_gemv_warp(64, 4096, GemvMode::Full);
+    let bytes = to_bytes(&spv);
+
+    // 字节级：只改 OpExecutionMode 的三个立即数，长度不变
+    let out = set_workgroup_size_bytes(&bytes, [64, 1, 1]);
+    assert_eq!(out.len(), bytes.len(), "字节级改写不应改变 SPIR-V 长度");
+    assert_eq!(workgroup_size_bytes(&out), Some([64, 1, 1]));
+    assert_eq!(workgroup_size_bytes(&bytes), Some([256, 1, 1]));
+
+    // 对照：走完整 IR 往返会膨胀（naga 的 spv-in 对 subgroup 指令不幂等）
+    let rt = write_spirv(&read_spirv(&bytes));
+    println!("字节级 {} 字｜IR 往返 {} 字", spv.len(), rt.len());
+    assert!(
+        rt.len() > spv.len(),
+        "IR 往返应膨胀（已知限制：每轮 globals +1、functions +3）"
+    );
 }

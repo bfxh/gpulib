@@ -28,10 +28,28 @@ fn dump_structure() {
     }
     println!("global_variables = {}", module.global_variables.len());
     for (h, gv) in module.global_variables.iter() {
-        println!("  gv {:?} {:?} binding={:?}", h, gv.name, gv.binding);
+        let ty_inner = &module.types[gv.ty].inner;
+        println!(
+            "  gv {:?} name={:?}\n     space={:?} binding={:?}\n     ty={:?}",
+            h, gv.name, gv.space, gv.binding, ty_inner
+        );
     }
 
     // 再写一次，看是否还能解析
     let out = write_spirv(&module);
     println!("往返后 SPIR-V：{} 字", out.len());
+
+    // 连续往返，观察膨胀是否收敛
+    let mut cur = module;
+    for i in 2..=4 {
+        let o = write_spirv(&cur);
+        let m = read_spirv(&to_bytes(&o));
+        println!(
+            "第 {i} 次往返：{} 字，globals={}，functions={}",
+            o.len(),
+            m.global_variables.len(),
+            m.functions.len()
+        );
+        cur = m;
+    }
 }
