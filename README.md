@@ -5,6 +5,30 @@
 > 目前只实现了 Vulkan 后端（Windows / Linux 全厂商）。Metal（macOS）与 CANN（昇腾）
 > 留了接口，尚未实现。详见文末「后续路线」。
 
+## 三进制：核心结果
+
+三值权重（{-1, 0, +1}）在 Vulkan compute 上，对比 int8：
+
+| 场景 | 加速比 |
+|---|---:|
+| decode（batch=1） | **2.28×** |
+| prefill（batch=8） | **4.22×** |
+| prefill（batch=32~64） | **5.23×** |
+
+原因：三值权重只需 **2 bit/参数**（int8 要 8 bit），数据量差 4×；且点积退化为
+`popc` 位运算（一条指令处理 32 个 trit，`dp4a` 只有 4 路）。
+
+全部用**标准 Vulkan compute + naga** 得到——没有自定义后端、warp shuffle、
+cooperative matrix。完整证据链（含两个负结果）见
+**[docs/TRIT-EVIDENCE.md](docs/TRIT-EVIDENCE.md)**。
+
+```bash
+# 复现三组读数
+cargo run --release -p gpulib-vulkan --example bench_trit_bw      # 6.69× 纯带宽上界
+cargo run --release -p gpulib-vulkan --example bench_gemv         # 2.28× 完整 GEMV
+cargo run --release -p gpulib-vulkan --example bench_gemm_batch   # 5.23× prefill
+```
+
 ## 为什么
 
 wgpu 的四个问题，以及本库对应的做法：
@@ -24,7 +48,7 @@ gpulib **6777 GFLOPS** vs wgpu **6090 GFLOPS**（同张 4060 Ti）。
 ```bash
 cd /d/KF/gpulib
 
-# 全部验收：集成测试 10 项，约 2 秒（需要可用的 Vulkan 驱动）
+# 全部验收：集成测试 71 项，约 6 秒（需要可用的 Vulkan 驱动）
 cargo test -q --release -p gpulib-vulkan
 
 # 真实负载：driftnet 的三值全连接层（CPU 参考对照）
