@@ -230,5 +230,44 @@ fn main() {
             if ok_bin { "OK" } else { "FAIL" },
             mism
         );
+
+        // ---- 批处理口径：摊掉固定提交开销后再看 ALU 差异 ----
+        // 单次 dispatch+sync 每次要吃约 60 µs 提交开销（见 bench_overhead），
+        // 会把 ALU 上的改进稀释掉。这里连续提交 N 次、只同步一次。
+        println!("  批处理口径（命令累积、一次提交）");
+        println!("    N  | 通用 µs/次 | 专用 µs/次 | 加速比");
+        for &n in &[1usize, 16, 64] {
+            let tg = bench(10, || {
+                for _ in 0..n {
+                    dev.dispatch(
+                        gen_pipe,
+                        &[b_wpos, b_wneg, b_xpos, b_xneg, b_y_gen, b_p_gen],
+                        groups,
+                    )
+                    .expect("派发通用版");
+                }
+                dev.sync().expect("同步");
+            }) * 1e6
+                / n as f64;
+            let tb = bench(10, || {
+                for _ in 0..n {
+                    dev.dispatch(
+                        bin_pipe,
+                        &[b_wpos, b_wneg, b_xbin, b_wpc, b_wnc, b_y_bin, b_p_bin],
+                        groups,
+                    )
+                    .expect("派发专用版");
+                }
+                dev.sync().expect("同步");
+            }) * 1e6
+                / n as f64;
+            println!(
+                "  {:>3} | {:>10.2} | {:>10.2} | {:>5.3}×",
+                n,
+                tg,
+                tb,
+                tg / tb
+            );
+        }
     }
 }
