@@ -195,6 +195,30 @@ rows=64 cols=96 words=3 batch=2｜DIFF 0｜最大误差 1.9e-6。
 踩坑：FC 权重按 batch 共享（`rb = r0 * p.words` 不含 batch 项），最初 CPU 参考按
 `[batch][rows][words]` 索引，导致恰好一半（b=1）不一致。
 
+## 真实负载：SWD 排序 + 差值（2026-11-17）
+
+`kernels/swd_sort.wgsl` + `kernels/swd_diff.wgsl` 迁移自
+`trit-grad/src/gpu/swd_sort_src.rs` 的两段内联 WGSL。`examples/swd.rs` CPU 参考对照：
+
+| 项 | 值 |
+|---|---|
+| 规模 | rows=512, nproj=64, count=7（32768 元素，64 个 workgroup） |
+| 排序值 / 原索引 | **DIFF = 0**（逐位） |
+| dp 最大绝对误差 | 2.384e-7 |
+| loss 最大相对误差 | 3.634e-6 |
+| GPU 三段 kernel | 1.47 ms |
+
+**算法**：每列一个 workgroup 的 key-value 双调排序（workgroup 内存 2×2048 f32），
+sort 对 P/Q 各派发一次（可并行），diff 再按 P 的原索引写回行主序并归约 loss。
+
+**迁移时修掉一个隐患**：原实现用
+`k[i] = select(x[i * d.nproj + col], 1e30, i >= d.rows)` 兜底，但 WGSL 的 `select`
+**会先求值两个分支**——`i >= rows` 时那是一次越界读，原项目靠 Vulkan 的
+`robustBufferAccess` 才没炸。改成显式 `if` 后语义不变且不越界。
+
+**测试数据必须唯一**：双调排序对相等键的相对顺序不作保证，所以示例用每列互不相同的值
+（P 递增、Q 用与 2^15 互质的 37 做模乘打散），索引才可能逐位对照。
+
 ## P3（2026-11-17）：批量上传 + HOST_CACHED 修复 —— 循环负载 37.88 → 5.17 ms（7.3×）
 
 **诊断过程（前两次归因都错了）**
