@@ -37,24 +37,34 @@
 **保留 API 的理由**：与 `download_q8` 对称；未来可用异步 dispatch（不等 sync）把 kernel
 开销藏进其他计算。当前实现是同步的，所以亏。
 
-## 异步 dispatch（负结果，2026-11-17）
+## 异步 dispatch（2026-11-17）
 
-`upload_q8` 改为只累积命令、不内部 `sync`（`pending_free` 延迟释放临时 buffer），
-对比「每次 sync」与「批后一次 sync」：
+`dispatch` 只累积命令，`sync()` 才提交 + 等待。收益取决于「fence 在总时间里的占比」。
 
-| 路径 | 67 MB |
+**多 kernel 场景（正结果）**——10 个 `vector_add`（每个仅几十微秒）一次提交：
+
+| 路径 | 每批（10 kernel） | 单次均摊 |
+|---|---:|---:|
+| 每次 dispatch 后 sync | 1.20 ms | 0.120 ms |
+| 批后一次 sync（异步） | **0.61 ms** | **0.061 ms** |
+
+**收益 48.9%**：fence 主导的小 kernel 场景，异步把 10 次 fence 压成 1 次。
+
+**upload_q8 场景（负结果）**——67 MB：
+
+| 路径 | 耗时 |
 |---|---:|
 | 上传 f32 | 17.56 ms |
 | upload_q8 每次 sync | 23.17 ms |
 | upload_q8 批后 sync（异步） | **24.05 ms** |
 
-**负结果**：异步反而慢 3.8%。原因：每次 `upload_q8` 的临时 buffer（int8 打包缓冲）
-在批处理时累积（5 次约 80 MB），超过内存池块大小（64 MB），触发更多分配；同步版本
-每次立即 `destroy`，能复用 free list。
+异步反而慢 3.8%。原因：每次 `upload_q8` 的临时 buffer（int8 打包缓冲）在批处理时累积
+（5 次约 80 MB），超过内存池块大小（64 MB），触发更多分配；同步版本每次立即 `destroy`，
+能复用 free list。
 
-**结论**：`upload_q8` 的负结果与 sync 次数无关，而是「反量化 kernel + 临时 buffer」
-的固定成本本身就超过了传输节省。异步机制（`pending_free` 延迟释放）保留——它对
-「连续多个 kernel 一次提交」仍是正确且必要的。
+**结论**：异步 dispatch 的收益 = 省掉的 fence 次数 × fence 开销。对 fence 主导的场景
+（多个小 kernel）收益显著（**-48.9%**）；对 `upload_q8` 这种临时 buffer 累积的场景无效。
+`upload_q8` 的负结果与 sync 次数无关，是「反量化 kernel + 临时 buffer」的固定成本。
 
 正确性：往返最大误差 5.0001e-3 ≤ scale/2 ✓。
 
