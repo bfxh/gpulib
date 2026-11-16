@@ -118,6 +118,15 @@ pub trait Device: Send + Sync {
         Err(Error::Unimplemented("download_q8：该后端未提供内置量化"))
     }
 
+    /// 把 f32 buffer 以 fp16 精度回读：**只回读 1/2 数据**（GPU 内打包）。
+    ///
+    /// 与 `download_q8` 的区别：不需要 `scale`、不做量化，保留 fp16 的 10 位尾数
+    /// （相对误差约 5e-4），可以直接当近似 f32 用；代价是只省一半带宽而非四分之三。
+    /// 默认未实现；提供内置打包 kernel 的后端（Vulkan）会覆盖它。
+    fn download_f16(&self, _buffer: Buffer) -> Result<Vec<f32>> {
+        Err(Error::Unimplemented("download_f16：该后端未提供内置 fp16 打包"))
+    }
+
     /// 把 int8 数据上传并反量化到 f32 buffer：**只传 1/4 数据**（GPU 内反量化）。
     ///
     /// 还原：`buffer[i] = data[i] as f32 * scale`。默认未实现；提供内置反量化 kernel

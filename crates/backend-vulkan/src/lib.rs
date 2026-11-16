@@ -15,6 +15,36 @@ use std::sync::Mutex;
 const QUANT_SPV: &[u8] = include_bytes!("../../../kernels/quantize_q8.spv");
 /// 内置反量化 kernel（int8 → f32），让 `upload_q8` 对称于 `download_q8`。
 const DEQUANT_SPV: &[u8] = include_bytes!("../../../kernels/dequantize_q8.spv");
+/// 内置 fp16 打包 kernel（2 个 f32 → 1 个 u32 装 2 个 f16），让 `download_f16` 只回读一半。
+const F16_SPV: &[u8] = include_bytes!("../../../kernels/pack_f16.spv");
+
+/// IEEE 754 binary16 → f32。手写解包，避免为一次转换引入 `half` 依赖。
+///
+/// 三个分支：零/次正规数、Inf/NaN、正规数。次正规数需要把尾数左移到隐藏位置，
+/// 同时指数按左移次数下调（初始 `127 - 15 + 1`）。
+pub fn f16_to_f32(h: u16) -> f32 {
+    let sign = ((h >> 15) & 1) as u32;
+    let exp = ((h >> 10) & 0x1f) as u32;
+    let frac = (h & 0x3ff) as u32;
+    let bits = if exp == 0 {
+        if frac == 0 {
+            sign << 31 // ±0
+        } else {
+            let mut e = 127 - 15 + 1;
+            let mut f = frac;
+            while f & 0x400 == 0 {
+                f <<= 1;
+                e -= 1;
+            }
+            (sign << 31) | (e << 23) | ((f & 0x3ff) << 13)
+        }
+    } else if exp == 0x1f {
+        (sign << 31) | (0xff << 23) | (frac << 13) // Inf / NaN
+    } else {
+        (sign << 31) | ((exp + 127 - 15) << 23) | (frac << 13)
+    };
+    f32::from_bits(bits)
+}
 
 struct GpuBuffer {
     buffer: vk::Buffer,
@@ -88,6 +118,8 @@ struct Inner {
     quant_pipeline: Option<PipelineId>,
     /// 内置反量化 kernel 的 pipeline（首次 `upload_q8` 时编译并缓存）。
     dequant_pipeline: Option<PipelineId>,
+    /// 内置 fp16 打包 kernel 的 pipeline（首次 `download_f16` 时编译并缓存）。
+    f16_pipeline: Option<PipelineId>,
     /// 异步 dispatch 留下的临时 buffer：等 `sync` 提交并完成后统一释放。
     pending_free: Vec<Buffer>,
     /// 上传/回读用的 host-visible 中转（对应 gpu.rs 里的 staging 模式）。
@@ -223,6 +255,7 @@ impl VulkanDevice {
             cmd_buf: cmd_bufs[0],
             quant_pipeline: None,
             dequant_pipeline: None,
+            f16_pipeline: None,
             pending_free: Vec::new(),
             staging: None,
             set_cache: HashMap::new(),
@@ -344,6 +377,40 @@ impl VulkanDevice {
         }
         stats.live_bytes = inner.buffers.values().map(|b| b.alloc_size).sum();
         stats
+    }
+
+    /// 取 device buffer 的字节长度。
+    fn buffer_len(&self, buffer: Buffer) -> Result<usize> {
+        let inner = self.inner.lock().expect("锁被污染");
+        let gpu = inner
+            .buffers
+            .get(&buffer.id.0)
+            .ok_or_else(|| Error::Invalid(format!("未知 buffer id {}", buffer.id.0)))?;
+        Ok(gpu.len)
+    }
+
+    /// 把 device buffer 拷到 staging，并在持锁期间以 `(只读指针, 字节数)` 交给闭包。
+    ///
+    /// staging 是复用的一块，闭包内**不得**再发起 `upload`/`download`（会覆写它），
+    /// 也不得再锁 `inner`（会自锁）。用于「拷回来就地处理」，省掉一次中转 memcpy。
+    fn with_staging<T>(&self, buffer: Buffer, f: impl FnOnce(*const u8, usize) -> T) -> Result<T> {
+        let (src, len) = {
+            let inner = self.inner.lock().expect("锁被污染");
+            let gpu = inner
+                .buffers
+                .get(&buffer.id.0)
+                .ok_or_else(|| Error::Invalid(format!("未知 buffer id {}", buffer.id.0)))?;
+            (gpu.buffer, gpu.len)
+        };
+        let staging_buffer = {
+            let mut inner = self.inner.lock().expect("锁被污染");
+            Self::ensure_staging(&self.device, &self.mem_props, &mut inner.staging, len)?;
+            inner.staging.as_ref().expect("刚建好").buffer
+        };
+        self.submit_copy(src, staging_buffer, len as u64)?;
+        let inner = self.inner.lock().expect("锁被污染");
+        let staging = inner.staging.as_ref().expect("刚建好");
+        Ok(f(staging.mapped as *const u8, len))
     }
 
     /// 确保 staging 容量 ≥ need（不足则按 2 的幂重建），复用同一块中转。
@@ -694,54 +761,39 @@ impl Device for VulkanDevice {
     }
 
     fn download(&self, buffer: Buffer) -> Result<Vec<u8>> {
-        let (src, len) = {
-            let inner = self.inner.lock().expect("锁被污染");
-            let gpu = inner
-                .buffers
-                .get(&buffer.id.0)
-                .ok_or_else(|| Error::Invalid(format!("未知 buffer id {}", buffer.id.0)))?;
-            (gpu.buffer, gpu.len)
-        };
+        let len = self.buffer_len(buffer)?;
         let mut out = vec![0u8; len];
         if len == 0 {
             return Ok(out);
         }
 
-        // 1) 显存 → staging
-        let staging_buffer = {
-            let mut inner = self.inner.lock().expect("锁被污染");
-            Self::ensure_staging(&self.device, &self.mem_props, &mut inner.staging, len)?;
-            inner.staging.as_ref().expect("刚建好").buffer
-        };
-        self.submit_copy(src, staging_buffer, len as u64)?;
-
-        // 2) 从 staging 读回：多线程 memcpy
-        //    单线程对大块只有 ~3 GB/s（67 MB 需 22 ms），按 1 MB 粒度切给多条线程。
-        let inner = self.inner.lock().expect("锁被污染");
-        let staging = inner.staging.as_ref().expect("刚建好");
-        let src_addr = staging.mapped;
-        let out_addr = out.as_mut_ptr() as usize;
-        let nthreads = (len / (1 << 20)).clamp(1, 4);
-        let chunk = len.div_ceil(nthreads);
-        // SAFETY: 各线程写 out 的不重叠区间；staging 是持久映射的只读源，提交已完成。
-        unsafe {
-            std::thread::scope(|scope| {
-                for t in 0..nthreads {
-                    let off = t * chunk;
-                    if off >= len {
-                        break;
+        // 从 staging 读回：多线程 memcpy
+        // 单线程对大块只有 ~3 GB/s（67 MB 需 22 ms），按 1 MB 粒度切给多条线程。
+        self.with_staging(buffer, |src_addr, len| {
+            let src = src_addr as usize;
+            let out_addr = out.as_mut_ptr() as usize;
+            let nthreads = (len / (1 << 20)).clamp(1, 4);
+            let chunk = len.div_ceil(nthreads);
+            // SAFETY: 各线程写 out 的不重叠区间；staging 是持久映射的只读源，提交已完成。
+            unsafe {
+                std::thread::scope(|scope| {
+                    for t in 0..nthreads {
+                        let off = t * chunk;
+                        if off >= len {
+                            break;
+                        }
+                        let size = (len - off).min(chunk);
+                        scope.spawn(move || {
+                            std::ptr::copy_nonoverlapping(
+                                (src + off) as *const u8,
+                                (out_addr + off) as *mut u8,
+                                size,
+                            );
+                        });
                     }
-                    let size = (len - off).min(chunk);
-                    scope.spawn(move || {
-                        std::ptr::copy_nonoverlapping(
-                            (src_addr + off) as *const u8,
-                            (out_addr + off) as *mut u8,
-                            size,
-                        );
-                    });
-                }
-            });
-        }
+                });
+            }
+        })?;
         Ok(out)
     }
 
@@ -822,6 +874,107 @@ impl Device for VulkanDevice {
 
         let _ = self.destroy_buffer(qbuf);
         let _ = self.destroy_buffer(pbuf);
+        result
+    }
+
+    fn download_f16(&self, buffer: Buffer) -> Result<Vec<f32>> {
+        let n = {
+            let inner = self.inner.lock().expect("锁被污染");
+            let gpu = inner
+                .buffers
+                .get(&buffer.id.0)
+                .ok_or_else(|| Error::Invalid(format!("未知 buffer id {}", buffer.id.0)))?;
+            gpu.len / 4
+        };
+        if n == 0 {
+            return Ok(Vec::new());
+        }
+        let pn = n.div_ceil(2); // 打包后的 u32 个数（一个 word 装 2 个 f16）
+
+        let pbuf = self.create_buffer(pn * 4)?;
+        let param = {
+            let b = self.create_buffer(16)?;
+            let mut bytes = Vec::with_capacity(16);
+            bytes.extend_from_slice(&(pn as u32).to_le_bytes());
+            bytes.resize(16, 0);
+            self.upload(b, &bytes)?;
+            b
+        };
+
+        // 取或建 fp16 打包 pipeline（首次调用时编译，之后复用）
+        let pipe = {
+            let cached = {
+                let inner = self.inner.lock().expect("锁被污染");
+                inner.f16_pipeline
+            };
+            match cached {
+                Some(p) => p,
+                None => {
+                    let spv: Vec<u32> = F16_SPV
+                        .chunks_exact(4)
+                        .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+                        .collect();
+                    let kernel = Kernel {
+                        source: KernelSource::SpirV(spv),
+                        entry: "main".to_string(),
+                        workgroup: [256, 1, 1],
+                        bindings: vec![
+                            BindingKind::Storage,
+                            BindingKind::Storage,
+                            BindingKind::Uniform,
+                        ],
+                    };
+                    let p = self.compile(&kernel)?;
+                    self.inner.lock().expect("锁被污染").f16_pipeline = Some(p);
+                    p
+                }
+            }
+        };
+
+        let groups = [(pn as u32).div_ceil(256), 1, 1];
+        let result = (|| -> Result<Vec<f32>> {
+            self.dispatch(pipe, &[buffer, pbuf, param], groups)?;
+            self.sync()?;
+            let mut out = vec![0.0f32; n];
+            // 直接从 staging 解包：省掉 download() 里那次中转 memcpy（32 MB 约 10 ms），
+            // 并且按 word 区间切给多条线程（CPU 解包 16M 元素约 10 ms，单线程）。
+            self.with_staging(pbuf, |src_addr, byte_len| {
+                let words = byte_len / 4;
+                let out_addr = out.as_mut_ptr() as usize;
+                let src = src_addr as usize;
+                let nthreads = (words / (1 << 20)).clamp(1, 4);
+                let chunk = words.div_ceil(nthreads);
+                // SAFETY: 各线程写 out 的不重叠区间；`f16_to_f32` 是纯函数；
+                // staging 只读且 copy 已提交完成。
+                unsafe {
+                    std::thread::scope(|scope| {
+                        for t in 0..nthreads {
+                            let w0 = t * chunk;
+                            if w0 >= words {
+                                break;
+                            }
+                            let wn = (words - w0).min(chunk);
+                            scope.spawn(move || {
+                                let sp = src as *const u32;
+                                let op = out_addr as *mut f32;
+                                for i in 0..wn {
+                                    let w = *sp.add(w0 + i);
+                                    let idx = (w0 + i) * 2;
+                                    *op.add(idx) = f16_to_f32((w & 0xffff) as u16);
+                                    if idx + 1 < n {
+                                        *op.add(idx + 1) = f16_to_f32((w >> 16) as u16);
+                                    }
+                                }
+                            });
+                        }
+                    });
+                }
+            })?;
+            Ok(out)
+        })();
+
+        let _ = self.destroy_buffer(pbuf);
+        let _ = self.destroy_buffer(param);
         result
     }
 

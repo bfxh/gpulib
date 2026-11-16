@@ -73,6 +73,7 @@ Metal = MSL，昇腾 = AscendC）。wgpu 的 naga 跨编译路线是它最重、
 | `dispatch(pipeline, &[buffers], groups)` | 累积命令（`sync` 时统一提交） |
 | `sync()` | 提交并等待 |
 | **`download_q8(buf, scale) -> Vec<i8>`** | **内置量化：回读量 1/4，-87% 回读时间** |
+| **`download_f16(buf) -> Vec<f32>`** | **内置 fp16 打包：回读量 1/2，64 MB -61.6%（无需 scale）** |
 | `upload_q8(buf, &[i8], scale)` | 对称接口（当前实现有负结果，见下） |
 
 `BindingKind::Storage` / `Uniform` 两种绑定。
@@ -88,6 +89,7 @@ Metal = MSL，昇腾 = AscendC）。wgpu 的 naga 跨编译路线是它最重、
 | **`fc`** | **driftnet 三值全连接层（原样迁移）** | **DIFF = 0，误差 1.9e-6** |
 | **`conv_tiled`** | **driftnet 核心卷积 419 行（tile + 2x 上采样融合）** | **DIFF = 0，误差 5.7e-6** |
 | `quantize_q8` / `dequantize_q8` | f32 ↔ int8 量化 | 误差 ≤ scale/2 |
+| **`pack_f16`** | **f32 → fp16 打包（2 个装进 1 个 u32）** | **ε = 0.63，64 MB 回读 −61.6%** |
 
 性能摘要：`vector_add` 16 M 档达理论带宽 88.1%；`conv_tiled` 大尺寸 **6777 GFLOPS**
 （FP32 峰值 30.8%，计算密度 920 FLOP/byte，属正常区间）；端到端 conv+量化回读
