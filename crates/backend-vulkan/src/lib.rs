@@ -22,6 +22,13 @@ struct Pipeline {
     bindings: u32,
 }
 
+/// host-visible 中转缓冲区（按需增长，复用）。
+struct Staging {
+    buffer: vk::Buffer,
+    memory: vk::DeviceMemory,
+    cap: usize,
+}
+
 struct Inner {
     buffers: HashMap<u64, GpuBuffer>,
     pipelines: HashMap<u64, Pipeline>,
@@ -30,6 +37,8 @@ struct Inner {
     desc_pool: vk::DescriptorPool,
     cmd_pool: vk::CommandPool,
     cmd_buf: vk::CommandBuffer,
+    /// 上传/回读用的 host-visible 中转（对应 gpu.rs 里的 staging 模式）。
+    staging: Option<Staging>,
     next_id: u64,
 }
 
@@ -146,6 +155,7 @@ impl VulkanDevice {
             desc_pool,
             cmd_pool,
             cmd_buf: cmd_bufs[0],
+            staging: None,
             next_id: 1,
         })
     }
@@ -157,6 +167,107 @@ impl VulkanDevice {
             }
         }
         Err(Error::Backend("找不到满足要求的内存类型".into()))
+    }
+
+    /// 确保 staging 容量 ≥ need（不足则按 2 的幂重建），复用同一块中转。
+    fn ensure_staging(
+        device: &ash::Device,
+        mem_props: &vk::PhysicalDeviceMemoryProperties,
+        staging: &mut Option<Staging>,
+        need: usize,
+    ) -> Result<()> {
+        if let Some(s) = staging.as_ref() {
+            if s.cap >= need {
+                return Ok(());
+            }
+        }
+        if let Some(old) = staging.take() {
+            // SAFETY: 旧 staging 已不再被引用（submit_copy 同步完成）。
+            unsafe {
+                device.destroy_buffer(old.buffer, None);
+                device.free_memory(old.memory, None);
+            }
+        }
+        let cap = need.next_power_of_two().max(4096);
+        let buffer_info = vk::BufferCreateInfo::default()
+            .size(cap as u64)
+            .usage(vk::BufferUsageFlags::TRANSFER_SRC | vk::BufferUsageFlags::TRANSFER_DST)
+            .sharing_mode(vk::SharingMode::EXCLUSIVE);
+        // SAFETY: 句柄由 Staging 持有，替换或销毁时释放。
+        unsafe {
+            let buffer = device
+                .create_buffer(&buffer_info, None)
+                .map_err(|e| Error::Backend(format!("创建 staging buffer 失败：{e}")))?;
+            let req = device.get_buffer_memory_requirements(buffer);
+            let mut mem_type = None;
+            for i in 0..mem_props.memory_type_count {
+                if req.memory_type_bits & (1 << i) != 0
+                    && mem_props.memory_types[i as usize]
+                        .property_flags
+                        .contains(
+                            vk::MemoryPropertyFlags::HOST_VISIBLE
+                                | vk::MemoryPropertyFlags::HOST_COHERENT,
+                        )
+                {
+                    mem_type = Some(i);
+                    break;
+                }
+            }
+            let Some(mem_type) = mem_type else {
+                return Err(Error::Backend("找不到 host-visible 内存类型".into()));
+            };
+            let alloc = vk::MemoryAllocateInfo::default()
+                .allocation_size(req.size)
+                .memory_type_index(mem_type);
+            let memory = device
+                .allocate_memory(&alloc, None)
+                .map_err(|e| Error::Backend(format!("分配 staging 内存失败：{e}")))?;
+            device
+                .bind_buffer_memory(buffer, memory, 0)
+                .map_err(|e| Error::Backend(format!("绑定 staging 内存失败：{e}")))?;
+            *staging = Some(Staging { buffer, memory, cap });
+        }
+        Ok(())
+    }
+
+    /// 提交一次 buffer→buffer 拷贝并等待完成（同步）。
+    fn submit_copy(&self, src: vk::Buffer, dst: vk::Buffer, len: u64) -> Result<()> {
+        let inner = self.inner.lock().expect("锁被污染");
+        let cmd = inner.cmd_buf;
+        // SAFETY: 命令缓冲复用前都已等待上一次提交完成。
+        unsafe {
+            self.device
+                .reset_command_buffer(cmd, vk::CommandBufferResetFlags::empty())
+                .map_err(|e| Error::Backend(format!("重置命令缓冲失败：{e}")))?;
+            let begin = vk::CommandBufferBeginInfo::default();
+            self.device
+                .begin_command_buffer(cmd, &begin)
+                .map_err(|e| Error::Backend(format!("begin_command_buffer 失败：{e}")))?;
+            let region = vk::BufferCopy {
+                src_offset: 0,
+                dst_offset: 0,
+                size: len,
+            };
+            self.device.cmd_copy_buffer(cmd, src, dst, &[region]);
+            self.device
+                .end_command_buffer(cmd)
+                .map_err(|e| Error::Backend(format!("end_command_buffer 失败：{e}")))?;
+            let cmds = [cmd];
+            let submit = vk::SubmitInfo::default().command_buffers(&cmds);
+            let fence_info = vk::FenceCreateInfo::default();
+            let fence = self
+                .device
+                .create_fence(&fence_info, None)
+                .map_err(|e| Error::Backend(format!("创建 fence 失败：{e}")))?;
+            self.device
+                .queue_submit(self.queue, &[submit], fence)
+                .map_err(|e| Error::Backend(format!("queue_submit 失败：{e}")))?;
+            self.device
+                .wait_for_fences(&[fence], true, u64::MAX)
+                .map_err(|e| Error::Backend(format!("等待 fence 失败：{e}")))?;
+            self.device.destroy_fence(fence, None);
+        }
+        Ok(())
     }
 
     fn descriptor_set_layout(&self, device: &ash::Device, bindings: u32) -> Result<vk::DescriptorSetLayout> {
@@ -185,16 +296,26 @@ impl Device for VulkanDevice {
         let inner = self.inner.lock().expect("锁被污染");
         let buffer_info = vk::BufferCreateInfo::default()
             .size(len as u64)
-            .usage(vk::BufferUsageFlags::STORAGE_BUFFER)
+            .usage(
+                vk::BufferUsageFlags::STORAGE_BUFFER
+                    | vk::BufferUsageFlags::TRANSFER_SRC
+                    | vk::BufferUsageFlags::TRANSFER_DST,
+            )
             .sharing_mode(vk::SharingMode::EXCLUSIVE);
         // SAFETY: 句柄在 drop 时随 Inner 一起销毁。
         let buffer = unsafe { self.device.create_buffer(&buffer_info, None) }
             .map_err(|e| Error::Backend(format!("创建 buffer 失败：{e}")))?;
         let req = unsafe { self.device.get_buffer_memory_requirements(buffer) };
-        let mem_type = self.find_memory_type(
-            req.memory_type_bits,
-            vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT,
-        )?;
+        // 计算用显存（DEVICE_LOCAL），对应 gpu.rs 里 STORAGE buffer 的用法；
+        // 找不到时退回 host-visible（集成显卡/受限环境）。
+        let mem_type = self
+            .find_memory_type(req.memory_type_bits, vk::MemoryPropertyFlags::DEVICE_LOCAL)
+            .or_else(|_| {
+                self.find_memory_type(
+                    req.memory_type_bits,
+                    vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT,
+                )
+            })?;
         let alloc = vk::MemoryAllocateInfo::default()
             .allocation_size(req.size)
             .memory_type_index(mem_type);
@@ -212,45 +333,79 @@ impl Device for VulkanDevice {
     }
 
     fn upload(&self, buffer: Buffer, data: &[u8]) -> Result<()> {
-        let inner = self.inner.lock().expect("锁被污染");
-        let gpu = inner
-            .buffers
-            .get(&buffer.id.0)
-            .ok_or_else(|| Error::Invalid(format!("未知 buffer id {}", buffer.id.0)))?;
-        if data.len() > gpu.len {
-            return Err(Error::Invalid(format!(
-                "上传 {} 字节超过 buffer 容量 {}",
-                data.len(),
-                gpu.len
-            )));
+        if data.is_empty() {
+            return Ok(());
         }
-        // SAFETY: 内存是 HOST_VISIBLE|HOST_COHERENT，映射后立即写完并解映射。
-        unsafe {
-            let ptr = self
-                .device
-                .map_memory(gpu.memory, 0, data.len() as u64, vk::MemoryMapFlags::empty())
-                .map_err(|e| Error::Backend(format!("map_memory 失败：{e}")))?;
-            std::ptr::copy_nonoverlapping(data.as_ptr(), ptr as *mut u8, data.len());
-            self.device.unmap_memory(gpu.memory);
-        }
-        Ok(())
+        let dst = {
+            let inner = self.inner.lock().expect("锁被污染");
+            let gpu = inner
+                .buffers
+                .get(&buffer.id.0)
+                .ok_or_else(|| Error::Invalid(format!("未知 buffer id {}", buffer.id.0)))?;
+            if data.len() > gpu.len {
+                return Err(Error::Invalid(format!(
+                    "上传 {} 字节超过 buffer 容量 {}",
+                    data.len(),
+                    gpu.len
+                )));
+            }
+            gpu.buffer
+        };
+
+        // 1) 写进 host-visible staging（对应 gpu.rs 的 staging 中转）。
+        let staging_buffer = {
+            let mut inner = self.inner.lock().expect("锁被污染");
+            Self::ensure_staging(&self.device, &self.mem_props, &mut inner.staging, data.len())?;
+            let staging = inner.staging.as_ref().expect("刚建好");
+            // SAFETY: staging 是 HOST_VISIBLE|HOST_COHERENT，写完立即解映射。
+            unsafe {
+                let ptr = self
+                    .device
+                    .map_memory(staging.memory, 0, data.len() as u64, vk::MemoryMapFlags::empty())
+                    .map_err(|e| Error::Backend(format!("map staging 失败：{e}")))?;
+                std::ptr::copy_nonoverlapping(data.as_ptr(), ptr as *mut u8, data.len());
+                self.device.unmap_memory(staging.memory);
+            }
+            staging.buffer
+        };
+
+        // 2) staging → 显存
+        self.submit_copy(staging_buffer, dst, data.len() as u64)
     }
 
     fn download(&self, buffer: Buffer) -> Result<Vec<u8>> {
+        let (src, len) = {
+            let inner = self.inner.lock().expect("锁被污染");
+            let gpu = inner
+                .buffers
+                .get(&buffer.id.0)
+                .ok_or_else(|| Error::Invalid(format!("未知 buffer id {}", buffer.id.0)))?;
+            (gpu.buffer, gpu.len)
+        };
+        let mut out = vec![0u8; len];
+        if len == 0 {
+            return Ok(out);
+        }
+
+        // 1) 显存 → staging
+        let staging_buffer = {
+            let mut inner = self.inner.lock().expect("锁被污染");
+            Self::ensure_staging(&self.device, &self.mem_props, &mut inner.staging, len)?;
+            inner.staging.as_ref().expect("刚建好").buffer
+        };
+        self.submit_copy(src, staging_buffer, len as u64)?;
+
+        // 2) 从 staging 读回（HOST_COHERENT，无需额外 invalidate）
         let inner = self.inner.lock().expect("锁被污染");
-        let gpu = inner
-            .buffers
-            .get(&buffer.id.0)
-            .ok_or_else(|| Error::Invalid(format!("未知 buffer id {}", buffer.id.0)))?;
-        let mut out = vec![0u8; gpu.len];
-        // SAFETY: 同上；读取前调用方应已 sync。
+        let staging = inner.staging.as_ref().expect("刚建好");
+        // SAFETY: submit_copy 已等待完成。
         unsafe {
             let ptr = self
                 .device
-                .map_memory(gpu.memory, 0, gpu.len as u64, vk::MemoryMapFlags::empty())
-                .map_err(|e| Error::Backend(format!("map_memory 失败：{e}")))?;
-            std::ptr::copy_nonoverlapping(ptr as *const u8, out.as_mut_ptr(), gpu.len);
-            self.device.unmap_memory(gpu.memory);
+                .map_memory(staging.memory, 0, len as u64, vk::MemoryMapFlags::empty())
+                .map_err(|e| Error::Backend(format!("map staging 失败：{e}")))?;
+            std::ptr::copy_nonoverlapping(ptr as *const u8, out.as_mut_ptr(), len);
+            self.device.unmap_memory(staging.memory);
         }
         Ok(out)
     }
@@ -467,6 +622,10 @@ impl Drop for VulkanDevice {
             for (_, gpu) in inner.buffers.drain() {
                 self.device.destroy_buffer(gpu.buffer, None);
                 self.device.free_memory(gpu.memory, None);
+            }
+            if let Some(staging) = inner.staging.take() {
+                self.device.destroy_buffer(staging.buffer, None);
+                self.device.free_memory(staging.memory, None);
             }
             self.device.destroy_descriptor_pool(inner.desc_pool, None);
             self.device.destroy_command_pool(inner.cmd_pool, None);
