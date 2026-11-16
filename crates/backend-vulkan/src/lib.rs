@@ -5,7 +5,9 @@
 //! 每个 buffer 独立分配，dispatch 同步等待。性能优化留到 P1。
 
 use ash::vk;
-use gpulib_core::{BindingKind, Buffer, BufferId, Device, Error, Kernel, KernelSource, PipelineId, Result};
+use gpulib_core::{
+    BindingKind, Buffer, BufferId, Device, Error, Kernel, KernelSource, PipelineId, Result,
+};
 use std::collections::HashMap;
 use std::sync::Mutex;
 
@@ -24,7 +26,7 @@ struct GpuBuffer {
     len: usize,
 }
 
-/// 一块预分配的显存，由多个 buffer 子分配（bump，不单独回收）。
+/// 一块预分配的显存，由多个 buffer 子分配：bump 分配 + 空闲列表回收。
 struct MemoryChunk {
     memory: vk::DeviceMemory,
     size: u64,
@@ -32,6 +34,28 @@ struct MemoryChunk {
     mem_type: u32,
     /// 空闲区间 `(offset, size)`，按 offset 排序；分配时首次适配。
     free: Vec<(u64, u64)>,
+}
+
+/// 内存池统计（由 `VulkanDevice::pool_stats` 返回）。
+///
+/// 用途：验收「长时间循环下显存不增长」——`chunks` 是 `vkAllocateMemory`
+/// 的累计次数，稳定负载下它必须是常数，否则训练会持续吃显存。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct PoolStats {
+    /// 显存块数（= 累计 `vkAllocateMemory` 次数）。
+    pub chunks: usize,
+    /// 块总容量（字节）。
+    pub total_bytes: u64,
+    /// 各块 bump 指针之和（含已回收、待复用但还没被再次拿走的空间）。
+    pub bump_used: u64,
+    /// 空闲列表里可复用的字节数。
+    pub free_bytes: u64,
+    /// 空闲区间个数，反映碎片化程度。
+    pub free_ranges: usize,
+    /// 存活 buffer 数。
+    pub live_buffers: usize,
+    /// 存活 buffer 的对齐后占用之和（真实在用显存）。
+    pub live_bytes: u64,
 }
 
 struct Pipeline {
@@ -114,7 +138,8 @@ impl VulkanDevice {
         let mut chosen: Option<(vk::PhysicalDevice, u32, String)> = None;
         for &physical in &physicals {
             let props = unsafe { instance.get_physical_device_properties(physical) };
-            let families = unsafe { instance.get_physical_device_queue_family_properties(physical) };
+            let families =
+                unsafe { instance.get_physical_device_queue_family_properties(physical) };
             for (family_index, family) in families.iter().enumerate() {
                 if family.queue_flags.contains(vk::QueueFlags::COMPUTE) {
                     let name = unsafe { std::ffi::CStr::from_ptr(props.device_name.as_ptr()) }
@@ -209,18 +234,23 @@ impl VulkanDevice {
 
     fn find_memory_type(&self, bits: u32, want: vk::MemoryPropertyFlags) -> Result<u32> {
         for i in 0..self.mem_props.memory_type_count {
-            if bits & (1 << i) != 0 && self.mem_props.memory_types[i as usize].property_flags.contains(want) {
+            if bits & (1 << i) != 0
+                && self.mem_props.memory_types[i as usize]
+                    .property_flags
+                    .contains(want)
+            {
                 return Ok(i);
             }
         }
         Err(Error::Backend("找不到满足要求的内存类型".into()))
     }
 
-    /// 从内存池 bump 分配：优先复用已有块，不够再申请一整块（64 MB 起）。
+    /// 从内存池分配：先空闲列表首次适配，再 bump，最后新建一整块（64 MB 起）。
     ///
-    /// P2 的取舍：只 bump 不回收（buffer 被 destroy 后空间仍留在块里）。
-    /// 对训练循环这种「同一批形状反复申请/释放」的负载足够；真正需要回收时再加 free list。
-    /// 从内存池分配：先空闲列表首次适配，再 bump，最后新建块。
+    /// `destroy_buffer` 把空间归还到所属块的空闲列表并合并相邻区间（`pool_free`），
+    /// 所以稳态训练循环下块数恒定（`bench_pool_recycle` 验收：200 轮恒为 1 块）。
+    /// 首次适配不挑最小合适区间，形状抖动大时会切碎大块——这是已知取舍，
+    /// 见 `docs/BENCH.md` 的剩余优化。
     /// 返回 `(块索引, 块内偏移, 对齐后大小)`。
     fn pool_alloc(
         device: &ash::Device,
@@ -293,6 +323,27 @@ impl VulkanDevice {
             merged.push((o, s));
         }
         c.free = merged;
+    }
+
+    /// 内存池统计：验收「长时间循环下显存不增长」。
+    ///
+    /// `bump_used` 含已回收、待复用的空间，所以真实占用看 `live_bytes`
+    /// （存活 buffer 的对齐后占用之和）；`chunks` 则是 `vkAllocateMemory` 次数。
+    pub fn pool_stats(&self) -> PoolStats {
+        let inner = self.inner.lock().expect("锁被污染");
+        let mut stats = PoolStats {
+            chunks: inner.chunks.len(),
+            live_buffers: inner.buffers.len(),
+            ..PoolStats::default()
+        };
+        for chunk in &inner.chunks {
+            stats.total_bytes += chunk.size;
+            stats.bump_used += chunk.used;
+            stats.free_ranges += chunk.free.len();
+            stats.free_bytes += chunk.free.iter().map(|(_, len)| *len).sum::<u64>();
+        }
+        stats.live_bytes = inner.buffers.values().map(|b| b.alloc_size).sum();
+        stats
     }
 
     /// 确保 staging 容量 ≥ need（不足则按 2 的幂重建），复用同一块中转。
@@ -369,7 +420,8 @@ impl VulkanDevice {
             // 持久映射：只 map 一次，后续读写直接用指针，避免反复 TLB 填充。
             let mapped = device
                 .map_memory(memory, 0, cap as u64, vk::MemoryMapFlags::empty())
-                .map_err(|e| Error::Backend(format!("持久 map staging 失败：{e}")))? as usize;
+                .map_err(|e| Error::Backend(format!("持久 map staging 失败：{e}")))?
+                as usize;
             *staging = Some(Staging {
                 buffer,
                 memory,
@@ -489,8 +541,13 @@ impl Device for VulkanDevice {
                 )
             })?;
         // P2：从内存池子分配（有空闲先复用，否则 bump 或新建块）。
-        let (chunk, offset, alloc_size) =
-            Self::pool_alloc(&self.device, &mut inner.chunks, req.size, req.alignment, mem_type)?;
+        let (chunk, offset, alloc_size) = Self::pool_alloc(
+            &self.device,
+            &mut inner.chunks,
+            req.size,
+            req.alignment,
+            mem_type,
+        )?;
         let memory = inner.chunks[chunk].memory;
         unsafe { self.device.bind_buffer_memory(buffer, memory, offset) }
             .map_err(|e| Error::Backend(format!("绑定 buffer 内存失败：{e}")))?;
@@ -562,15 +619,16 @@ impl Device for VulkanDevice {
         // 1) 写进 host-visible staging（对应 gpu.rs 的 staging 中转）。
         let staging_buffer = {
             let mut inner = self.inner.lock().expect("锁被污染");
-            Self::ensure_staging(&self.device, &self.mem_props, &mut inner.staging, data.len())?;
+            Self::ensure_staging(
+                &self.device,
+                &self.mem_props,
+                &mut inner.staging,
+                data.len(),
+            )?;
             let staging = inner.staging.as_ref().expect("刚建好");
             // SAFETY: staging 是持久映射的 HOST_VISIBLE|HOST_COHERENT 内存。
             unsafe {
-                std::ptr::copy_nonoverlapping(
-                    data.as_ptr(),
-                    staging.mapped as *mut u8,
-                    data.len(),
-                );
+                std::ptr::copy_nonoverlapping(data.as_ptr(), staging.mapped as *mut u8, data.len());
             }
             staging.buffer
         };
@@ -1010,7 +1068,8 @@ impl Device for VulkanDevice {
                 &[set],
                 &[],
             );
-            self.device.cmd_dispatch(vk_cmd, groups[0], groups[1], groups[2]);
+            self.device
+                .cmd_dispatch(vk_cmd, groups[0], groups[1], groups[2]);
 
             // dispatch 之间加屏障，保证下一个 kernel 看到上一次的写入。
             let barrier = vk::MemoryBarrier::default()
