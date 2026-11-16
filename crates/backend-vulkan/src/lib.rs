@@ -88,6 +88,81 @@ pub struct PoolStats {
     pub live_bytes: u64,
 }
 
+/// 一个 cooperative matrix 的尺寸与类型组合（`VK_KHR_cooperative_matrix`）。
+///
+/// `m`/`n`/`k` 是矩阵形状，`a_type`/`b_type` 是乘数类型，`c_type` 是累加器，
+/// `result_type` 是输出。设备会返回若干条，覆盖它支持的全部组合。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CoopMatProps {
+    pub m: u32,
+    pub n: u32,
+    pub k: u32,
+    pub a_type: String,
+    pub b_type: String,
+    pub c_type: String,
+    pub result_type: String,
+    pub saturating_accumulation: bool,
+    pub scope: String,
+}
+
+impl CoopMatProps {
+    /// 人类可读的一行摘要，例如 `16x16x16 a=f16 b=f16 c=f32 r=f32 subgroup`。
+    pub fn summary(&self) -> String {
+        format!(
+            "{}x{}x{} a={} b={} c={} r={} {}{}",
+            self.m,
+            self.n,
+            self.k,
+            self.a_type,
+            self.b_type,
+            self.c_type,
+            self.result_type,
+            self.scope,
+            if self.saturating_accumulation {
+                " sat"
+            } else {
+                ""
+            }
+        )
+    }
+}
+
+/// `vk::ComponentTypeKHR` → 短名（`f16` / `i8` / …）。
+fn component_type_name(t: vk::ComponentTypeKHR) -> String {
+    match t {
+        vk::ComponentTypeKHR::FLOAT16 => "f16",
+        vk::ComponentTypeKHR::FLOAT32 => "f32",
+        vk::ComponentTypeKHR::FLOAT64 => "f64",
+        vk::ComponentTypeKHR::SINT8 => "i8",
+        vk::ComponentTypeKHR::SINT16 => "i16",
+        vk::ComponentTypeKHR::SINT32 => "i32",
+        vk::ComponentTypeKHR::SINT64 => "i64",
+        vk::ComponentTypeKHR::UINT8 => "u8",
+        vk::ComponentTypeKHR::UINT16 => "u16",
+        vk::ComponentTypeKHR::UINT32 => "u32",
+        vk::ComponentTypeKHR::UINT64 => "u64",
+        // ash 0.38 尚未定义 FP8 常量（VK_EXT_shader_float8 的枚举值），按规范数值识别。
+        other if other.as_raw() == 1000491002 => "fp8_e4m3",
+        other if other.as_raw() == 1000491003 => "fp8_e5m2",
+        // NV 扩展里的低精度类型（16×16×16 + f32 累加，疑似 FP6/FP4），保留原始值。
+        other if other.as_raw() == 1000141000 => "nv_lowp_1000141000",
+        other => return format!("unknown({})", other.as_raw()),
+    }
+    .to_string()
+}
+
+/// `vk::ScopeKHR` → 短名。
+fn scope_name(s: vk::ScopeKHR) -> String {
+    match s {
+        vk::ScopeKHR::DEVICE => "device",
+        vk::ScopeKHR::WORKGROUP => "workgroup",
+        vk::ScopeKHR::SUBGROUP => "subgroup",
+        vk::ScopeKHR::QUEUE_FAMILY => "queue_family",
+        other => return format!("unknown({})", other.as_raw()),
+    }
+    .to_string()
+}
+
 struct Pipeline {
     pipeline: vk::Pipeline,
     layout: vk::PipelineLayout,
@@ -152,6 +227,8 @@ pub struct VulkanDevice {
     /// 另一个线程会覆盖 staging，导致数据串写。这把锁把整段串起来。
     /// 加锁顺序固定为 `staging_lock → inner`，不会与 `inner` 形成环。
     staging_lock: Mutex<()>,
+    /// 设备是否支持 `VK_KHR_cooperative_matrix`（创建时据此决定是否启用扩展）。
+    has_coopmat: bool,
     name: String,
 }
 
@@ -196,12 +273,32 @@ impl VulkanDevice {
             return Err(Error::Backend("没有带 compute 队列的 Vulkan 设备".into()));
         };
 
+        // 能力探测：设备支持 cooperative matrix 时才启用扩展（P0 张量核实验的前置）。
+        let has_coopmat = unsafe { instance.enumerate_device_extension_properties(physical) }
+            .map(|exts| {
+                exts.iter().any(|e| {
+                    // SAFETY: 驱动返回的 extension_name 是以 NUL 结尾的字符串。
+                    unsafe { std::ffi::CStr::from_ptr(e.extension_name.as_ptr()) }
+                        .to_str()
+                        .map(|s| s == "VK_KHR_cooperative_matrix")
+                        .unwrap_or(false)
+                })
+            })
+            .unwrap_or(false);
+
         let priorities = [1.0f32];
         let queue_info = vk::DeviceQueueCreateInfo::default()
             .queue_family_index(queue_family)
             .queue_priorities(&priorities);
         let queue_infos = [queue_info];
-        let device_info = vk::DeviceCreateInfo::default().queue_create_infos(&queue_infos);
+        // ash 0.38 的 `enabled_extension_names` 收 `&[*const c_char]`。
+        let mut device_exts: Vec<*const std::ffi::c_char> = Vec::new();
+        if has_coopmat {
+            device_exts.push(c"VK_KHR_cooperative_matrix".as_ptr());
+        }
+        let device_info = vk::DeviceCreateInfo::default()
+            .queue_create_infos(&queue_infos)
+            .enabled_extension_names(&device_exts);
         let device = unsafe { instance.create_device(physical, &device_info, None) }
             .map_err(|e| Error::Backend(format!("创建逻辑设备失败：{e}")))?;
         let queue = unsafe { device.get_device_queue(queue_family, 0) };
@@ -219,6 +316,7 @@ impl VulkanDevice {
             mem_props,
             inner: Mutex::new(inner),
             staging_lock: Mutex::new(()),
+            has_coopmat,
             name: format!("vulkan/{name}"),
         })
     }
@@ -393,6 +491,34 @@ impl VulkanDevice {
         }
         stats.live_bytes = inner.buffers.values().map(|b| b.alloc_size).sum();
         stats
+    }
+
+    /// 枚举设备支持的 cooperative matrix 组合。
+    ///
+    /// 返回空 `Vec` 表示设备/驱动没有 `VK_KHR_cooperative_matrix`
+    /// （此时创建设备时也没有启用该扩展）。
+    pub fn cooperative_matrix_properties(&self) -> Result<Vec<CoopMatProps>> {
+        if !self.has_coopmat {
+            return Ok(Vec::new());
+        }
+        let cm = ash::khr::cooperative_matrix::Instance::new(&self._entry, &self.instance);
+        // SAFETY: 扩展已在创建设备时启用（`has_coopmat` 为真）。
+        let raw = unsafe { cm.get_physical_device_cooperative_matrix_properties(self.physical) }
+            .map_err(|e| Error::Backend(format!("枚举 cooperative matrix 属性失败：{e}")))?;
+        Ok(raw
+            .into_iter()
+            .map(|p| CoopMatProps {
+                m: p.m_size,
+                n: p.n_size,
+                k: p.k_size,
+                a_type: component_type_name(p.a_type),
+                b_type: component_type_name(p.b_type),
+                c_type: component_type_name(p.c_type),
+                result_type: component_type_name(p.result_type),
+                saturating_accumulation: p.saturating_accumulation != 0,
+                scope: scope_name(p.scope),
+            })
+            .collect())
     }
 
     /// 取 device buffer 的字节长度。

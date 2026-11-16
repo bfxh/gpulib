@@ -43,6 +43,7 @@ cargo run --release -p gpulib-vulkan --example bit_hamming  # 纯二进制 1 bit
 cargo run --release -p gpulib-vulkan --example int8_dot     # int8 dp4a
 
 # 性能与对照
+cargo run --release -p gpulib-vulkan --example coopmat_probe     # 张量核支持矩阵（本机 15 种组合）
 cargo run --release -p gpulib-vulkan --example bench_chain       # 三层 conv 链：激活驻留 -33.7%
 cargo run --release -p gpulib-vulkan --example bench_conv        # 6777 GFLOPS
 cargo run --release -p gpulib-vulkan --example bench_conv_wgpu   # 同 kernel 的 wgpu 对照
