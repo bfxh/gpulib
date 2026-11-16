@@ -12,6 +12,7 @@ use std::time::Instant;
 const GEMV_I8_SPV: &[u8] = include_bytes!("../../../kernels/gemv_i8.spv");
 const GEMV_TRIT_SPV: &[u8] = include_bytes!("../../../kernels/gemv_trit.spv");
 const GEMV_TRIT_IW_SPV: &[u8] = include_bytes!("../../../kernels/gemv_trit_iw.spv");
+const GEMV_TRIT_SW_SPV: &[u8] = include_bytes!("../../../kernels/gemv_trit_sw.spv");
 
 fn spv_words(bytes: &[u8]) -> Vec<u32> {
     bytes
@@ -173,10 +174,46 @@ fn main() {
         dev.sync().expect("同步");
     });
 
+    // ---------------- swizzle 布局（32 行一组转置）----------------
+    let words_k = k / 16;
+    let mut wsw = vec![0u32; iw_words];
+    for mm in 0..m {
+        let mg = mm / 32;
+        let ml = mm % 32;
+        for wi in 0..words_k {
+            wsw[(mg * words_k + wi) * 32 + ml] = 0xAAAA_AAAAu32;
+        }
+    }
+    let raw_sw: Vec<u8> = wsw.iter().flat_map(|x| x.to_le_bytes()).collect();
+    let b_wsw = dev.create_buffer(iw_bytes).expect("分配 swizzle 权重");
+    dev.upload(b_wsw, &raw_sw).expect("上传 swizzle 权重");
+    let b_y_sw = dev.create_buffer(m * 4).expect("分配 y");
+    let b_p_sw = params_buf(&dev, m as u32, k as u32);
+
+    let sw_pipe = dev
+        .compile(&Kernel {
+            source: KernelSource::SpirV(spv_words(GEMV_TRIT_SW_SPV)),
+            entry: "main".to_string(),
+            workgroup: [256, 1, 1],
+            bindings: vec![
+                BindingKind::Storage,
+                BindingKind::Storage,
+                BindingKind::Storage,
+                BindingKind::Uniform,
+            ],
+        })
+        .expect("编译 gemv_trit_sw");
+    let t_sw = bench(10, || {
+        dev.dispatch(sw_pipe, &[b_wsw, b_xiw, b_y_sw, b_p_sw], groups_i8)
+            .expect("派发 swizzle");
+        dev.sync().expect("同步");
+    });
+
     // ---------------- 报告 ----------------
     let bw_i8 = i8_bytes as f64 / t_i8 / 1e9;
     let bw_trit = trit_bytes as f64 / t_trit / 1e9;
     let bw_iw = iw_bytes as f64 / t_iw / 1e9;
+    let bw_sw = iw_bytes as f64 / t_sw / 1e9;
 
     println!(
         "\nGEMV M={m} K={k}（{} 万次乘加，batch=1）",
@@ -201,9 +238,16 @@ fn main() {
         bw_iw
     );
     println!(
-        "\n  数据量比 {:.2}×｜int8→双数组 {:.2}×｜int8→交错 {:.2}×",
+        "  trit swizzle（{:>5.1} MB）：{:>7.3} ms｜{:>6.1} GB/s",
+        iw_bytes as f64 / 1e6,
+        t_sw * 1e3,
+        bw_sw
+    );
+    println!(
+        "\n  数据量比 {:.2}×｜int8→双数组 {:.2}×｜int8→交错 {:.2}×｜int8→swizzle {:.2}×",
         i8_bytes as f64 / trit_bytes as f64,
         t_i8 / t_trit,
-        t_i8 / t_iw
+        t_i8 / t_iw,
+        t_i8 / t_sw
     );
 }
