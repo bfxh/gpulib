@@ -137,11 +137,39 @@ cargo test --release
    cooperative matrix 只支持 16×16。自研 SPIR-V 后端可能进一步提升。
 4. **单卡单尺寸**。M=4096 K=4096 是中等规模；更大/更小的形状可能表现不同。
 
+## 为什么不用 NPU（2026-11 实测）
+
+本机另有一块 Intel AI Boost（NPU 3720：INT8 13.11 TOPS、FP16 6.55 TOPS）。
+实测结论：**NPU 吃不到三进制的核心收益**，因为它没有 kernel 提交接口。
+
+NPU 只能经 graph extension API 把整张图交给 UMD 编译器，且仅支持静态 shape、
+FP16/INT8 逐元素布局——**2-bit 位平面无法表达**。同尺寸（N=K=4096）矩阵乘：
+
+| 设备 / 权重 | batch=1 | batch=64 | batch=256 |
+|---|---:|---:|---:|
+| NPU / 三进制 | 1.599 ms | 2.156 ms | 7.104 ms |
+| NPU / 随机 int8 | 1.862 ms | 2.622 ms | 9.493 ms |
+| iGPU / 三进制 | 1.389 ms | 1.949 ms | 4.205 ms |
+| **4060 Ti / trit 位平面** | **0.094 ms** | **1.273 ms** | — |
+
+两点值得记下：
+
+1. **NPU 上三进制确实略快**（+16% / +22% / +34%，随 batch 增大），但来源是 ALU 侧
+   强度削减（1/3 权重为零 + 值域极窄），不是带宽。同样的对照在 iGPU 上只有 +4%、
+   CPU 上是负的——**只有 NPU 的编译器吃到了这个优化**。
+2. **decode 的 17× 差距里有 8× 是存储格式造成的**（2-bit 打包 4.2 MB vs f16 33.5 MB），
+   这部分 NPU 永远拿不到。
+
+所以本机的取舍是：三进制走 Vulkan（4060 Ti / iGPU），NPU 留给低功耗常驻小模型。
+若目标之一是「摆脱 NVIDIA」，**iGPU 才是答案**（batch=1024 达 1045 GMAC/s，
+是 NPU 峰值的 1.7×），不是 NPU。完整数据见 `docs/NPU-NOTES.md`。
+
 ## 相关文档
 
 | 文档 | 内容 |
 |---|---|
 | `docs/BENCH.md` | 全部性能读数（含 11 项正结果、9 项负结果） |
+| `docs/NPU-NOTES.md` | NPU 实测：为什么图级加速器拿不到三进制收益 |
 | `docs/MEMORY-REUSE.md` | 复用范围分析（thread/warp/block/grid） |
 | `docs/TRIT-DRIVER.md` | 三进制驱动栈方案（对比 gpu-unlock） |
 | `docs/COOPMAT.md` | 张量核能力探测（15 种组合） |
