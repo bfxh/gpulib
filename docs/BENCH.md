@@ -22,6 +22,15 @@
 量化 kernel `kernels/quantize_q8.wgsl`：`q = clamp(round(x/scale), -127, 127)`，
 4 个 int8 打包进一个 u32。
 
+**端到端验证**（`examples/bench_conv_quant.rs`）
+
+| 流程 | 耗时 |
+|---|---:|
+| A) conv → 回读 f32 67 MB | 48.78 ms |
+| B) conv → 量化 → 回读 int8 16.8 MB | **15.94 ms** |
+
+**端到端收益 67.3%**：计算时间不变（~11.85 ms），回读从 36.6 ms 降到 5.2 ms。
+
 ## 回读优化：多线程 memcpy（2026-11-17）
 
 **诊断链**：回读 67 MB 需要 44~55 ms（1.2~1.5 GB/s）。拆开后是
