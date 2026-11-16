@@ -49,6 +49,11 @@
 
 数据量比 4.00×，时间比 **6.86×**（超过数据量比，因为 int8 的解包 ALU 更重）。
 
+> **口径警告**：上表是单次 `dispatch + sync` 口径，0.087 ms 里有约 60 µs 是提交
+> 开销。同一 kernel 走批处理口径（N=32）是 **0.019 ms / 902.2 GB/s**——这才是
+> 4.2 MB 级权重全命中 L2 时的真实读带宽。后文所有「占上界百分之多少」都以
+> **902.2 GB/s** 为分母，不要用 192.6。
+
 > 命令：`cargo run --release -p gpulib-vulkan --example bench_trit_bw`
 
 ### 第 2 级：完整 GEMV — 2.14×
@@ -101,6 +106,29 @@ LLM 推理是连续多步，不会每步同步。把 N 次 dispatch 累积、一
 | workgroup tiling（32 KB 共享内存） | 1.51× ❌ | **GEMV 里每个权重只被用一次**——复用前提不成立，只是多一次拷贝 + 16 次 barrier |
 
 这两个负结果说明了同一件事：**GEMV 没有复用可挖**，改访存布局无效。
+
+### 第 3.5 级：warp 协作 — 4.95×（改并行划分，而不是布局）
+
+两个负结果说明「改权重排列」无效。真正有效的是改**并行划分**：不再让一个线程
+算一整行，而是让**一个 warp 协作算一行**——lane 读该行的 lane、lane+32、
+lane+64、lane+96 四个 word，warp 内 32 个线程每次迭代正好覆盖连续 32 word
+（128 字节），完全合并；最后 `subgroupAdd` 归约，lane 0 写回。
+
+`subgroupAdd` 需要 `enable subgroups`，WGSL 前端拒绝，所以用 naga IR 直接构造
+`OpGroupNonUniformIAdd` 生成 SPIR-V（`examples/subgroup_gemv.rs`）。
+
+批处理 N=32 口径（M=K=4096，权重 4.2 MB）：
+
+| 方案 | µs/次 | 有效带宽 | 占真实上界(902.2) |
+|---|---:|---:|---:|
+| 双数组（每线程一行） | 33.67 | 124.6 GB/s | 13.8% |
+| **warp 协作（subgroupAdd）** | **6.81** | **616.0 GB/s** | **68.3%** |
+| 真实纯读上界 | 4.66 | 902.2 GB/s | 100% |
+
+**4.95× 加速**，正确性 4096 行全部与标量参考一致。访存效率从 14% 提到 68%，
+距上界仍有 1.46× 空间。
+
+> 命令：`cargo run --release -p gpulib-vulkan --example subgroup_gemv`
 
 ### 第 4 级：prefill（batch>1）— 4.72×
 
