@@ -64,6 +64,8 @@ struct Inner {
     quant_pipeline: Option<PipelineId>,
     /// 内置反量化 kernel 的 pipeline（首次 `upload_q8` 时编译并缓存）。
     dequant_pipeline: Option<PipelineId>,
+    /// 异步 dispatch 留下的临时 buffer：等 `sync` 提交并完成后统一释放。
+    pending_free: Vec<Buffer>,
     /// 上传/回读用的 host-visible 中转（对应 gpu.rs 里的 staging 模式）。
     staging: Option<Staging>,
     /// descriptor set 按 buffer 组合缓存（P1：不再每次 dispatch 分配/释放）。
@@ -196,6 +198,7 @@ impl VulkanDevice {
             cmd_buf: cmd_bufs[0],
             quant_pipeline: None,
             dequant_pipeline: None,
+            pending_free: Vec::new(),
             staging: None,
             set_cache: HashMap::new(),
             cmd_open: false,
@@ -836,16 +839,17 @@ impl Device for VulkanDevice {
             }
         };
 
-        // 4) 反量化进目标 buffer
+        // 4) 反量化进目标 buffer——只累积命令，**不 sync**：
+        //    同 queue 顺序保证后续 dispatch / download 之前它已执行完。
         let groups = [(qn as u32).div_ceil(256), 1, 1];
-        let result = (|| -> Result<()> {
-            self.dispatch(pipe, &[qbuf, buffer, pbuf], groups)?;
-            self.sync()
-        })();
-
-        let _ = self.destroy_buffer(qbuf);
-        let _ = self.destroy_buffer(pbuf);
-        result
+        self.dispatch(pipe, &[qbuf, buffer, pbuf], groups)?;
+        // 临时 buffer 延迟到 sync 之后释放，避免与未提交的命令冲突。
+        {
+            let mut inner = self.inner.lock().expect("锁被污染");
+            inner.pending_free.push(qbuf);
+            inner.pending_free.push(pbuf);
+        }
+        Ok(())
     }
 
     fn compile(&self, kernel: &Kernel) -> Result<PipelineId> {
@@ -1026,7 +1030,16 @@ impl Device for VulkanDevice {
     }
 
     fn sync(&self) -> Result<()> {
-        self.flush()
+        self.flush()?;
+        // 异步 dispatch 留下的临时 buffer 现在可以安全释放了。
+        let pending = {
+            let mut inner = self.inner.lock().expect("锁被污染");
+            std::mem::take(&mut inner.pending_free)
+        };
+        for b in pending {
+            let _ = self.destroy_buffer(b);
+        }
+        Ok(())
     }
 }
 

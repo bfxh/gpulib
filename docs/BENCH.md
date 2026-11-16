@@ -37,6 +37,25 @@
 **保留 API 的理由**：与 `download_q8` 对称；未来可用异步 dispatch（不等 sync）把 kernel
 开销藏进其他计算。当前实现是同步的，所以亏。
 
+## 异步 dispatch（负结果，2026-11-17）
+
+`upload_q8` 改为只累积命令、不内部 `sync`（`pending_free` 延迟释放临时 buffer），
+对比「每次 sync」与「批后一次 sync」：
+
+| 路径 | 67 MB |
+|---|---:|
+| 上传 f32 | 17.56 ms |
+| upload_q8 每次 sync | 23.17 ms |
+| upload_q8 批后 sync（异步） | **24.05 ms** |
+
+**负结果**：异步反而慢 3.8%。原因：每次 `upload_q8` 的临时 buffer（int8 打包缓冲）
+在批处理时累积（5 次约 80 MB），超过内存池块大小（64 MB），触发更多分配；同步版本
+每次立即 `destroy`，能复用 free list。
+
+**结论**：`upload_q8` 的负结果与 sync 次数无关，而是「反量化 kernel + 临时 buffer」
+的固定成本本身就超过了传输节省。异步机制（`pending_free` 延迟释放）保留——它对
+「连续多个 kernel 一次提交」仍是正确且必要的。
+
 正确性：往返最大误差 5.0001e-3 ≤ scale/2 ✓。
 
 **端到端验证**（`examples/bench_conv_quant.rs`）
