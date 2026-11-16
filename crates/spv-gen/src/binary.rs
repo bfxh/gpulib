@@ -187,6 +187,8 @@ pub mod op {
     pub const DECORATE: u16 = 71;
     pub const BIT_COUNT: u16 = 205;
     pub const GROUP_NON_UNIFORM_I_ADD: u16 = 349;
+    pub const BITCAST: u16 = 124;
+    pub const LOGICAL_OR: u16 = 169;
 
     // ---- 数据流分析需要的结果位置信息 ----
     pub const TYPE_POINTER: u16 = 32;
@@ -215,6 +217,7 @@ pub mod op {
     pub const LABEL: u16 = 248;
     pub const BRANCH: u16 = 249;
     pub const BRANCH_CONDITIONAL: u16 = 250;
+    pub const RETURN: u16 = 253;
 }
 
 /// 常用 ExecutionMode。

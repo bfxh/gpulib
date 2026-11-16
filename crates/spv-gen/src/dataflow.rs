@@ -56,6 +56,11 @@ pub fn layout(opcode: u16) -> Option<Layout> {
         ENTRY_POINT => lay(None, None, &[1]),
         EXECUTION_MODE => lay(None, None, &[0]),
         LOAD | BIT_COUNT => lay(Some(1), Some(0), &[2]),
+        BITCAST => lay(Some(1), Some(0), &[2]),
+        LOGICAL_OR => lay(Some(1), Some(0), &[2, 3]),
+        RETURN => lay(None, None, &[]),
+        TYPE_VOID | TYPE_BOOL => lay(Some(0), None, &[]),
+        TYPE_FUNCTION => lay(Some(0), None, &[1, 2, 3, 4, 5, 6, 7]),
 
         I_ADD | I_SUB | I_MUL | U_DIV | U_MOD | S_DIV | S_MOD | S_LESS_THAN | U_LESS_THAN
         | I_EQUAL | LOGICAL_AND | SHIFT_LEFT_LOGICAL | SHIFT_RIGHT_LOGICAL | BITWISE_AND

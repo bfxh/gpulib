@@ -38,9 +38,9 @@ impl Type {
             Type::Void => "void".into(),
             Type::Bool => "bool".into(),
             Type::Int { width, signed } => {
-                format!("{}{}", if *signed { "i" } else { "u" }, width * 8)
+                format!("{}{}", if *signed { "i" } else { "u" }, width)
             }
-            Type::Float { width } => format!("f{}", width * 8),
+            Type::Float { width } => format!("f{}", width),
             Type::Vector { component, count } => format!("vec{count}<%{component}>"),
             Type::Array { element, length } => format!("array<%{element}, %{length}>"),
             Type::Struct { members } => format!("struct<{} 个成员>", members.len()),
