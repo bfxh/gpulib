@@ -2,27 +2,43 @@
 
 > 全部读数：RTX 4060 Ti（显存带宽理论值 288 GB/s），20 次迭代，预热 3 次。
 
-## P2（2026-11-17）：常驻显存基础设施
-
-**问题**：原 API 没有 `destroy_buffer`，buffer 只增不减——训练循环跑几轮就 OOM；且每个
-buffer 一次 `vkAllocateMemory`，分配成本高。
+## P3（2026-11-17）：批量上传 + HOST_CACHED 修复 —— 循环负载 37.88 → 5.17 ms（7.3×）
 
 **改动**
 
-- `Device::destroy_buffer` 加入 core trait（常驻语义：生命周期由调用方显式管理）
-- 内存池：`pool_alloc` 以 64 MB 为块 bump 子分配，按 `req.alignment` 对齐；多 buffer 共享同一块
-- `destroy_buffer` 同时失效引用它的 descriptor 缓存（否则悬垂），并归还 descriptor set
-- `Drop` 改为「只销毁 VkBuffer，统一释放 chunk」——不再是每个 buffer 一次 `free_memory`
+1. `upload_many` / `submit_copies`：N 个 buffer 一次 staging 写入 + 一次 submit（N 次 fence → 1 次）
+2. **关键修复**：staging 内存优先 `HOST_VISIBLE | HOST_COHERENT | HOST_CACHED`
 
-**读数**（训练循环式负载：每轮分配 3 个 4 MB buffer → 上传 → dispatch → 回读 → 释放）
+**诊断过程（前两次归因都错了，记下来）**
 
-```text
-50 轮｜1.909 s｜每轮 38.19 ms
-```
+| 轮次 | 假设 | 结果 |
+|---|---|---|
+| ① | 「6 次 fence 是主开销」 | 实现批量上传后总时间 **没变**（38.19 → 38.14 ms），假设被推翻 |
+| ② | 「staging 落在 reBAR 显存（DEVICE_LOCAL\|HOST_VISIBLE）」 | 排除 DEVICE_LOCAL 后仍是 36.21 ms，假设被推翻 |
+| ③ | 分段计时：分配/上传/dispatch/sync/回读/释放 | **回读 35.15 ms（93%）** |
+| ④ | 再拆 map/memcpy/unmap | **memcpy 33.51 ms**，map/unmap 都是 0.00 |
+| ⑤ | 根因：staging 缺 `HOST_CACHED` | 修复后 memcpy **1.33 ms** ✓ |
 
-**这一轮暴露的下一个瓶颈**：38 ms/轮里绝大部分不是算力，而是 **6 次 fence 等待**
-（2 次 upload + 1 次 sync + 1 次 download，每次 upload/download 各自 submit+fence）。
-=> 下一步应做「批量上传/下载」：多个 buffer 的数据合并进一次 staging 写入、一次 submit。
+**读数**
+
+| 指标 | 修复前 | 修复后 |
+|---|---:|---:|
+| download 4 MB | 35.36 ms（0.1 GB/s） | **2.75 ms（1.5 GB/s）** |
+| 循环负载每轮（分配 3 buffer + 上传 + dispatch + 回读 + 释放） | 37.88 ms | **5.17 ms** |
+| ├ 回读 | 35.15 ms | 2.73 ms |
+| ├ 上传 | 2.41 ms | 2.14 ms |
+| └ dispatch / sync / 分配 / 释放 | 0.22 ms | 0.20 ms |
+
+**教训**：Vulkan 里 `HOST_VISIBLE | HOST_COHERENT` 不等于「CPU 读写都快」。缺 `HOST_CACHED`
+的是 write-combined 内存——CPU 写还行，**读回慢一个数量级**（4 MB 要 33 ms）。
+wgpu 用 `MemoryHints` 挡的正是这一类问题，自己写后端必须显式处理。
+
+## P2（2026-11-17）：常驻显存基础设施
+
+- `Device::destroy_buffer` 加入 core trait（此前 buffer 只增不减，训练循环跑几轮就 OOM）
+- 内存池 `pool_alloc`：64 MB 为块 bump 子分配，按 `req.alignment` 对齐，多 buffer 共享一块
+- `destroy_buffer` 同时失效引用它的 descriptor 缓存并归还 set
+- `Drop` 改为「只销毁 VkBuffer，统一释放 chunk」
 
 ## P1.1（2026-11-17）：workgroup 64 → 256
 
@@ -66,9 +82,9 @@ dot = popc(a+ & b+) + popc(a- & b-) - popc(a+ & b-) - popc(a- & b+)
 布局对齐 `driftnet/trit-grad/src/gpu_tern.rs` 的 `Pack`（pos/neg 双位平面，每 32 trit 一个 u32），
 NVIDIA 上走 `LOP3` + `POPC`。验收：32768 trit，CPU 109 = GPU 109。
 
-## 剩余优化（按预期收益）
+## 剩余优化
 
-1. **批量上传/下载**：合并为一次 staging 写入 + 一次 submit（P2 实测每轮 6 次 fence 是主开销）
-2. int8 定点路径：对齐 `driftnet/src/dp4a.rs` 的 `dot4I8Packed`
-3. 纯二进制 kernel（1 bit/元素）：掩码、汉明距离、bitset 集合运算
-4. 内存池 free list（现在只 bump 不回收，长时间运行会持续增长）
+1. int8 定点路径：对齐 `driftnet/src/dp4a.rs` 的 `dot4I8Packed`（激活 int8 + 三值权重）
+2. 纯二进制 kernel（1 bit/元素）：掩码、汉明距离、bitset 集合运算
+3. 内存池 free list（现在只 bump 不回收，长时间运行会持续增长）
+4. 上传/回读分离的 staging（读写各一块，避免 write-combined 与 cached 互相妥协）

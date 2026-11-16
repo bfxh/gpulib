@@ -95,6 +95,15 @@ pub trait Device: Send + Sync {
     /// 主机 → 设备。
     fn upload(&self, buffer: Buffer, data: &[u8]) -> Result<()>;
 
+    /// 批量上传。后端可合并成一次 staging 写入 + 一次 submit；
+    /// 默认实现退化为逐个 `upload`（语义正确，只是多几次 fence）。
+    fn upload_many(&self, items: &[(Buffer, &[u8])]) -> Result<()> {
+        for (buffer, data) in items {
+            self.upload(*buffer, data)?;
+        }
+        Ok(())
+    }
+
     /// 设备 → 主机。
     fn download(&self, buffer: Buffer) -> Result<Vec<u8>>;
 
@@ -111,6 +120,15 @@ pub trait Device: Send + Sync {
 /// 把 f32 切片按字节上传的便捷封装。
 pub fn upload_f32<D: Device + ?Sized>(dev: &D, buffer: Buffer, data: &[f32]) -> Result<()> {
     dev.upload(buffer, bytemuck::cast_slice(data))
+}
+
+/// 批量上传 f32 切片（后端会合并成一次提交）。
+pub fn upload_many_f32<D: Device + ?Sized>(dev: &D, items: &[(Buffer, &[f32])]) -> Result<()> {
+    let pairs: Vec<(Buffer, &[u8])> = items
+        .iter()
+        .map(|(buffer, data)| (*buffer, bytemuck::cast_slice(*data)))
+        .collect();
+    dev.upload_many(&pairs)
 }
 
 /// 把缓冲区下载成 f32 向量。

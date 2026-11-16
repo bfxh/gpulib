@@ -254,20 +254,34 @@ impl VulkanDevice {
                 .create_buffer(&buffer_info, None)
                 .map_err(|e| Error::Backend(format!("创建 staging buffer 失败：{e}")))?;
             let req = device.get_buffer_memory_requirements(buffer);
-            let mut mem_type = None;
+            // staging 内存的优先级（Vulkan 经典陷阱）：
+            //   1) HOST_VISIBLE | HOST_COHERENT | HOST_CACHED —— CPU 读回快
+            //   2) HOST_VISIBLE | HOST_COHERENT（不可缓存，write-combined）—— CPU 读回极慢
+            //   3) DEVICE_LOCAL | HOST_VISIBLE（reBAR/BAR）—— 兜底
+            // 缺 HOST_CACHED 时实测 4 MB memcpy 要 33 ms（0.12 GB/s）。
+            let mut cached: Option<u32> = None;
+            let mut plain: Option<u32> = None;
+            let mut fallback: Option<u32> = None;
             for i in 0..mem_props.memory_type_count {
-                if req.memory_type_bits & (1 << i) != 0
-                    && mem_props.memory_types[i as usize]
-                        .property_flags
-                        .contains(
-                            vk::MemoryPropertyFlags::HOST_VISIBLE
-                                | vk::MemoryPropertyFlags::HOST_COHERENT,
-                        )
-                {
-                    mem_type = Some(i);
+                if req.memory_type_bits & (1 << i) == 0 {
+                    continue;
+                }
+                let flags = mem_props.memory_types[i as usize].property_flags;
+                if !flags.contains(
+                    vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT,
+                ) {
+                    continue;
+                }
+                if flags.contains(vk::MemoryPropertyFlags::DEVICE_LOCAL) {
+                    fallback = fallback.or(Some(i));
+                } else if flags.contains(vk::MemoryPropertyFlags::HOST_CACHED) {
+                    cached = Some(i);
                     break;
+                } else {
+                    plain = plain.or(Some(i));
                 }
             }
+            let mem_type = cached.or(plain).or(fallback);
             let Some(mem_type) = mem_type else {
                 return Err(Error::Backend("找不到 host-visible 内存类型".into()));
             };
@@ -287,6 +301,14 @@ impl VulkanDevice {
 
     /// 提交一次 buffer→buffer 拷贝并等待完成（同步）。
     fn submit_copy(&self, src: vk::Buffer, dst: vk::Buffer, len: u64) -> Result<()> {
+        self.submit_copies(&[(src, dst, 0, 0, len)])
+    }
+
+    /// 一次提交多条 buffer→buffer 拷贝并等待完成（P3：把 N 次 fence 压成 1 次）。
+    fn submit_copies(&self, copies: &[(vk::Buffer, vk::Buffer, u64, u64, u64)]) -> Result<()> {
+        if copies.is_empty() {
+            return Ok(());
+        }
         // 先提交累积的 dispatch，避免命令缓冲状态冲突。
         self.flush()?;
         let inner = self.inner.lock().expect("锁被污染");
@@ -300,12 +322,14 @@ impl VulkanDevice {
             self.device
                 .begin_command_buffer(cmd, &begin)
                 .map_err(|e| Error::Backend(format!("begin_command_buffer 失败：{e}")))?;
-            let region = vk::BufferCopy {
-                src_offset: 0,
-                dst_offset: 0,
-                size: len,
-            };
-            self.device.cmd_copy_buffer(cmd, src, dst, &[region]);
+            for (src, dst, src_off, dst_off, len) in copies {
+                let region = vk::BufferCopy {
+                    src_offset: *src_off,
+                    dst_offset: *dst_off,
+                    size: *len,
+                };
+                self.device.cmd_copy_buffer(cmd, *src, *dst, &[region]);
+            }
             self.device
                 .end_command_buffer(cmd)
                 .map_err(|e| Error::Backend(format!("end_command_buffer 失败：{e}")))?;
@@ -461,6 +485,67 @@ impl Device for VulkanDevice {
         self.submit_copy(staging_buffer, dst, data.len() as u64)
     }
 
+    fn upload_many(&self, items: &[(Buffer, &[u8])]) -> Result<()> {
+        if items.is_empty() {
+            return Ok(());
+        }
+        // 1) 解析目标句柄 + 规划 staging 布局（连续排布）
+        let mut plan: Vec<(vk::Buffer, u64, usize)> = Vec::with_capacity(items.len());
+        let mut total = 0usize;
+        {
+            let inner = self.inner.lock().expect("锁被污染");
+            for (buffer, data) in items {
+                let gpu = inner
+                    .buffers
+                    .get(&buffer.id.0)
+                    .ok_or_else(|| Error::Invalid(format!("未知 buffer id {}", buffer.id.0)))?;
+                if data.len() > gpu.len {
+                    return Err(Error::Invalid(format!(
+                        "上传 {} 字节超过 buffer 容量 {}",
+                        data.len(),
+                        gpu.len
+                    )));
+                }
+                plan.push((gpu.buffer, total as u64, data.len()));
+                total += data.len();
+            }
+        }
+        if total == 0 {
+            return Ok(());
+        }
+
+        // 2) 一次性写进 staging（只 map/unmap 一次）
+        let staging_buffer = {
+            let mut inner = self.inner.lock().expect("锁被污染");
+            Self::ensure_staging(&self.device, &self.mem_props, &mut inner.staging, total)?;
+            let staging = inner.staging.as_ref().expect("刚建好");
+            // SAFETY: staging 是 HOST_VISIBLE|HOST_COHERENT，写完立即解映射。
+            unsafe {
+                let ptr = self
+                    .device
+                    .map_memory(staging.memory, 0, total as u64, vk::MemoryMapFlags::empty())
+                    .map_err(|e| Error::Backend(format!("map staging 失败：{e}")))?;
+                let base = ptr as *mut u8;
+                for ((_, data), (_, offset, _)) in items.iter().zip(&plan) {
+                    std::ptr::copy_nonoverlapping(
+                        data.as_ptr(),
+                        base.add(*offset as usize),
+                        data.len(),
+                    );
+                }
+                self.device.unmap_memory(staging.memory);
+            }
+            staging.buffer
+        };
+
+        // 3) 一次提交多条 copy（P3：N 次 fence → 1 次）
+        let copies: Vec<(vk::Buffer, vk::Buffer, u64, u64, u64)> = plan
+            .iter()
+            .map(|(dst, offset, len)| (staging_buffer, *dst, *offset, 0, *len as u64))
+            .collect();
+        self.submit_copies(&copies)
+    }
+
     fn download(&self, buffer: Buffer) -> Result<Vec<u8>> {
         let (src, len) = {
             let inner = self.inner.lock().expect("锁被污染");
@@ -483,7 +568,7 @@ impl Device for VulkanDevice {
         };
         self.submit_copy(src, staging_buffer, len as u64)?;
 
-        // 2) 从 staging 读回（HOST_COHERENT，无需额外 invalidate）
+        // 2) 从 staging 读回（HOST_CACHED|HOST_COHERENT，可直接读）
         let inner = self.inner.lock().expect("锁被污染");
         let staging = inner.staging.as_ref().expect("刚建好");
         // SAFETY: submit_copy 已等待完成。
