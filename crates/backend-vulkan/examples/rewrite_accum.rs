@@ -262,17 +262,19 @@ fn main() {
     ];
     let groups = [dispatch_groups(M), 1, 1];
 
-    let run = |spv_words: Vec<u32>| -> Vec<i32> {
-        let pipe = dev
-            .compile(&Kernel {
-                source: KernelSource::SpirV(spv_words),
-                entry: "main".to_string(),
-                workgroup: [256, 1, 1],
-                bindings: vec![BindingKind::Storage; 5],
-            })
-            .expect("编译失败");
-        dev.dispatch(pipe, &bufs, groups).expect("派发");
-        dev.sync().expect("同步");
+    let make_pipe = |spv_words: Vec<u32>| {
+        dev.compile(&Kernel {
+            source: KernelSource::SpirV(spv_words),
+            entry: "main".to_string(),
+            workgroup: [256, 1, 1],
+            bindings: vec![BindingKind::Storage; 5],
+        })
+        .expect("编译失败")
+    };
+    let pipe_before = make_pipe(build_trit_gemv_warp(M, K, GemvMode::Full));
+    let pipe_after = make_pipe(words);
+
+    let read_y = || -> Vec<i32> {
         dev.download(bufs[4])
             .expect("回读")
             .chunks_exact(4)
@@ -280,8 +282,12 @@ fn main() {
             .collect()
     };
 
-    let y_before = run(build_trit_gemv_warp(M, K, GemvMode::Full));
-    let y_after = run(words);
+    dev.dispatch(pipe_before, &bufs, groups).expect("派发");
+    dev.sync().expect("同步");
+    let y_before = read_y();
+    dev.dispatch(pipe_after, &bufs, groups).expect("派发");
+    dev.sync().expect("同步");
+    let y_after = read_y();
 
     let diff = y_before
         .iter()
@@ -292,4 +298,34 @@ fn main() {
     println!("改写前后各 {} 个输出，不一致 {diff} 个", y_after.len());
     assert_eq!(diff, 0, "改写改变了语义！");
     println!("✓ u32 域重写后语义完全一致");
+
+    // ---- 性能：批处理口径，摊掉约 60 µs 的提交开销 ----
+    let n = 32usize;
+    let bench = |pipe| -> f64 {
+        let run_once = || {
+            for _ in 0..n {
+                dev.dispatch(pipe, &bufs, groups).expect("派发");
+            }
+            dev.sync().expect("同步");
+        };
+        run_once();
+        let mut best = f64::INFINITY;
+        for _ in 0..15 {
+            let t = std::time::Instant::now();
+            run_once();
+            best = best.min(t.elapsed().as_secs_f64());
+        }
+        best * 1e6 / n as f64
+    };
+
+    let t_before = bench(pipe_before);
+    let t_after = bench(pipe_after);
+    println!("\n=== 性能（批处理 N={n}，M=K={M}）===");
+    println!("  改写前：{t_before:.2} µs/次");
+    println!("  改写后：{t_after:.2} µs/次");
+    println!(
+        "  变化：{:+.2}%（{}）",
+        (t_after - t_before) / t_before * 100.0,
+        if t_after < t_before { "更快" } else { "更慢或持平" }
+    );
 }
