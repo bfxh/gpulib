@@ -37,11 +37,15 @@ fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_id) lid
     }
     red[lid.x] = acc;
     workgroupBarrier();
-    if (lid.x == 0u) {
-        var s = 0.0;
-        for (var i = 0u; i < 256u; i = i + 1u) {
-            s = s + red[i];
+    // 树形归约：log2(256) = 8 步，每步一半线程并行。
+    // 原来只有线程 0 串行加 256 次，这里是 8 步并行（每步后仍需 barrier 保证可见性）。
+    for (var stride = 128u; stride > 0u; stride = stride / 2u) {
+        if (lid.x < stride) {
+            red[lid.x] = red[lid.x] + red[lid.x + stride];
         }
-        lp[col] = s;
+        workgroupBarrier();
+    }
+    if (lid.x == 0u) {
+        lp[col] = red[0];
     }
 }
