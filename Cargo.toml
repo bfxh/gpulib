@@ -3,6 +3,7 @@ resolver = "3"
 members = [
     "crates/core",
     "crates/backend-vulkan",
+    "crates/backend-cann",
 ]
 
 [workspace.package]

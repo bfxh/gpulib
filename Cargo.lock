@@ -243,6 +243,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "gpulib-cann"
+version = "0.1.0"
+dependencies = [
+ "gpulib-core",
+]
+
+[[package]]
 name = "gpulib-core"
 version = "0.1.0"
 dependencies = [

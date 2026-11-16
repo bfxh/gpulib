@@ -111,9 +111,13 @@ Metal = MSL，昇腾 = AscendC）。wgpu 的 naga 跨编译路线是它最重、
 ## 后续路线
 
 1. **Metal 后端**（macOS）——`metal` crate + MSL，跑通 P0 验收集
-2. **CANN 后端**（华为昇腾）——需 Atlas 卡 + CANN SDK，本机无法验证，只能先留接口
+2. **CANN 后端**（华为昇腾）——**骨架已就位**：`crates/backend-cann` 里是完整的
+   `Device` trait 实现（全部返回 `Unimplemented`），`src/lib.rs` 顶部有 gpulib → ACL 的
+   逐项映射表和 4 条与 Vulkan 的关键差异（无运行时着色器编译、UB/L1 内存层级、
+   无 descriptor set、fp16 优先）。接入真机时按表填即可。
 3. **更多 kernel 迁移**——`CONV_TILED` 变体、SWD、上采样
-4. **异步 dispatch**——`upload_q8` 的负结果说明同步 sync 太贵；若 dispatch 可等，kernel 开销能藏进其他计算
+4. ~~异步 dispatch~~ —— **已完成**：`dispatch` 只累积命令、`sync` 统一提交；
+   多 kernel 场景 **-48.9%**（1.20 → 0.61 ms），见 `docs/BENCH.md`
 
 ## 目录结构
 
