@@ -85,7 +85,12 @@ pub trait Device: Send + Sync {
     fn name(&self) -> &str;
 
     /// 分配 `len` 字节的 device buffer（同时可作为读写目标）。
+    ///
+    /// buffer 的生命周期由调用方掌握：不会自动回收，用完必须 `destroy_buffer`。
     fn create_buffer(&self, len: usize) -> Result<Buffer>;
+
+    /// 释放 buffer。常驻语义要求显式释放，否则训练循环会耗尽显存。
+    fn destroy_buffer(&self, buffer: Buffer) -> Result<()>;
 
     /// 主机 → 设备。
     fn upload(&self, buffer: Buffer, data: &[u8]) -> Result<()>;

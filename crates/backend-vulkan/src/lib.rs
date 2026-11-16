@@ -11,8 +11,18 @@ use std::sync::Mutex;
 
 struct GpuBuffer {
     buffer: vk::Buffer,
-    memory: vk::DeviceMemory,
+    /// 在所属内存块内的偏移（内存池子分配）。
+    #[allow(dead_code)]
+    offset: u64,
     len: usize,
+}
+
+/// 一块预分配的显存，由多个 buffer 子分配（bump，不单独回收）。
+struct MemoryChunk {
+    memory: vk::DeviceMemory,
+    size: u64,
+    used: u64,
+    mem_type: u32,
 }
 
 struct Pipeline {
@@ -43,6 +53,8 @@ struct Inner {
     set_cache: HashMap<Vec<u64>, vk::DescriptorSet>,
     /// 命令缓冲是否正在累积（P1 批处理：多次 dispatch 一次 submit）。
     cmd_open: bool,
+    /// 预分配的显存块，buffer 从里面 bump 子分配（P2：常驻/复用）。
+    chunks: Vec<MemoryChunk>,
     next_id: u64,
 }
 
@@ -162,6 +174,7 @@ impl VulkanDevice {
             staging: None,
             set_cache: HashMap::new(),
             cmd_open: false,
+            chunks: Vec::new(),
             next_id: 1,
         })
     }
@@ -173,6 +186,42 @@ impl VulkanDevice {
             }
         }
         Err(Error::Backend("找不到满足要求的内存类型".into()))
+    }
+
+    /// 从内存池 bump 分配：优先复用已有块，不够再申请一整块（64 MB 起）。
+    ///
+    /// P2 的取舍：只 bump 不回收（buffer 被 destroy 后空间仍留在块里）。
+    /// 对训练循环这种「同一批形状反复申请/释放」的负载足够；真正需要回收时再加 free list。
+    fn pool_alloc(
+        device: &ash::Device,
+        chunks: &mut Vec<MemoryChunk>,
+        size: u64,
+        alignment: u64,
+        mem_type: u32,
+    ) -> Result<(vk::DeviceMemory, u64)> {
+        let align = alignment.max(256);
+        let need = size.div_ceil(align) * align;
+        for chunk in chunks.iter_mut() {
+            if chunk.mem_type == mem_type && chunk.size - chunk.used >= need {
+                let offset = chunk.used;
+                chunk.used += need;
+                return Ok((chunk.memory, offset));
+            }
+        }
+        let cap = need.max(64 << 20);
+        let alloc = vk::MemoryAllocateInfo::default()
+            .allocation_size(cap)
+            .memory_type_index(mem_type);
+        // SAFETY: 块由 Inner 持有，Drop 时统一释放。
+        let memory = unsafe { device.allocate_memory(&alloc, None) }
+            .map_err(|e| Error::Backend(format!("分配显存块失败：{e}")))?;
+        chunks.push(MemoryChunk {
+            memory,
+            size: cap,
+            used: need,
+            mem_type,
+        });
+        Ok((memory, 0))
     }
 
     /// 确保 staging 容量 ≥ need（不足则按 2 的幂重建），复用同一块中转。
@@ -301,7 +350,7 @@ impl Device for VulkanDevice {
     }
 
     fn create_buffer(&self, len: usize) -> Result<Buffer> {
-        let inner = self.inner.lock().expect("锁被污染");
+        let mut inner = self.inner.lock().expect("锁被污染");
         let buffer_info = vk::BufferCreateInfo::default()
             .size(len as u64)
             .usage(
@@ -310,7 +359,7 @@ impl Device for VulkanDevice {
                     | vk::BufferUsageFlags::TRANSFER_DST,
             )
             .sharing_mode(vk::SharingMode::EXCLUSIVE);
-        // SAFETY: 句柄在 drop 时随 Inner 一起销毁。
+        // SAFETY: 句柄在 destroy_buffer / Drop 时销毁。
         let buffer = unsafe { self.device.create_buffer(&buffer_info, None) }
             .map_err(|e| Error::Backend(format!("创建 buffer 失败：{e}")))?;
         let req = unsafe { self.device.get_buffer_memory_requirements(buffer) };
@@ -324,20 +373,51 @@ impl Device for VulkanDevice {
                     vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT,
                 )
             })?;
-        let alloc = vk::MemoryAllocateInfo::default()
-            .allocation_size(req.size)
-            .memory_type_index(mem_type);
-        let memory = unsafe { self.device.allocate_memory(&alloc, None) }
-            .map_err(|e| Error::Backend(format!("分配显存失败：{e}")))?;
-        unsafe { self.device.bind_buffer_memory(buffer, memory, 0) }
+        // P2：从内存池 bump 子分配，不再每个 buffer 一次 vkAllocateMemory。
+        let (memory, offset) =
+            Self::pool_alloc(&self.device, &mut inner.chunks, req.size, req.alignment, mem_type)?;
+        unsafe { self.device.bind_buffer_memory(buffer, memory, offset) }
             .map_err(|e| Error::Backend(format!("绑定 buffer 内存失败：{e}")))?;
 
         let id = inner.next_id;
-        drop(inner);
-        let mut inner = self.inner.lock().expect("锁被污染");
         inner.next_id += 1;
-        inner.buffers.insert(id, GpuBuffer { buffer, memory, len });
-        Ok(Buffer { id: BufferId(id), len })
+        inner.buffers.insert(
+            id,
+            GpuBuffer {
+                buffer,
+                offset,
+                len,
+            },
+        );
+        Ok(Buffer {
+            id: BufferId(id),
+            len,
+        })
+    }
+
+    fn destroy_buffer(&self, buffer: Buffer) -> Result<()> {
+        let mut inner = self.inner.lock().expect("锁被污染");
+        if let Some(gpu) = inner.buffers.remove(&buffer.id.0) {
+            // SAFETY: 句柄由这个 buffer 独占；显存由 chunk 持有，不单独 free。
+            unsafe { self.device.destroy_buffer(gpu.buffer, None) };
+        }
+        // 引用该 buffer 的 descriptor set 必须失效，否则会悬垂。
+        let mut stale = Vec::new();
+        inner.set_cache.retain(|key, set| {
+            if key.contains(&buffer.id.0) {
+                stale.push(*set);
+                false
+            } else {
+                true
+            }
+        });
+        if !stale.is_empty() {
+            // SAFETY: 池带 FREE_DESCRIPTOR_SET。
+            unsafe {
+                let _ = self.device.free_descriptor_sets(inner.desc_pool, &stale);
+            }
+        }
+        Ok(())
     }
 
     fn upload(&self, buffer: Buffer, data: &[u8]) -> Result<()> {
@@ -647,8 +727,11 @@ impl Drop for VulkanDevice {
                 self.device.destroy_descriptor_set_layout(layout, None);
             }
             for (_, gpu) in inner.buffers.drain() {
+                // 只销毁 VkBuffer；显存由 chunk 持有（多个 buffer 可能共享同一块）。
                 self.device.destroy_buffer(gpu.buffer, None);
-                self.device.free_memory(gpu.memory, None);
+            }
+            for chunk in inner.chunks.drain(..) {
+                self.device.free_memory(chunk.memory, None);
             }
             if let Some(staging) = inner.staging.take() {
                 self.device.destroy_buffer(staging.buffer, None);
