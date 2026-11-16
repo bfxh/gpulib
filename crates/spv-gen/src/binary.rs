@@ -183,6 +183,33 @@ pub mod op {
     pub const DECORATE: u16 = 71;
     pub const BIT_COUNT: u16 = 205;
     pub const GROUP_NON_UNIFORM_I_ADD: u16 = 349;
+
+    // ---- 数据流分析需要的结果位置信息 ----
+    pub const TYPE_POINTER: u16 = 32;
+    pub const FUNCTION_PARAMETER: u16 = 55;
+    pub const ACCESS_CHAIN: u16 = 65;
+    pub const COMPOSITE_EXTRACT: u16 = 81;
+    pub const I_ADD: u16 = 128;
+    pub const I_SUB: u16 = 130;
+    pub const I_MUL: u16 = 132;
+    pub const U_DIV: u16 = 134;
+    pub const S_DIV: u16 = 135;
+    pub const U_MOD: u16 = 137;
+    pub const S_MOD: u16 = 139;
+    pub const LOGICAL_AND: u16 = 168;
+    pub const I_EQUAL: u16 = 170;
+    pub const U_LESS_THAN: u16 = 172;
+    pub const S_LESS_THAN: u16 = 177;
+    pub const SHIFT_RIGHT_LOGICAL: u16 = 194;
+    pub const SHIFT_LEFT_LOGICAL: u16 = 196;
+    pub const BITWISE_OR: u16 = 197;
+    pub const BITWISE_XOR: u16 = 198;
+    pub const BITWISE_AND: u16 = 199;
+    pub const LOOP_MERGE: u16 = 246;
+    pub const SELECTION_MERGE: u16 = 247;
+    pub const LABEL: u16 = 248;
+    pub const BRANCH: u16 = 249;
+    pub const BRANCH_CONDITIONAL: u16 = 250;
 }
 
 /// 常用 ExecutionMode。
