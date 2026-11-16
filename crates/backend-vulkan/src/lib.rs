@@ -42,6 +42,9 @@ struct Staging {
     buffer: vk::Buffer,
     memory: vk::DeviceMemory,
     cap: usize,
+    /// 持久映射的指针（创建时 map 一次）。
+    /// 反复 map/unmap 大块内存要反复填 TLB：实测 67 MB 回读只有 1.5 GB/s。
+    mapped: usize,
 }
 
 struct Inner {
@@ -293,6 +296,7 @@ impl VulkanDevice {
         if let Some(old) = staging.take() {
             // SAFETY: 旧 staging 已不再被引用（submit_copy 同步完成）。
             unsafe {
+                device.unmap_memory(old.memory);
                 device.destroy_buffer(old.buffer, None);
                 device.free_memory(old.memory, None);
             }
@@ -348,7 +352,16 @@ impl VulkanDevice {
             device
                 .bind_buffer_memory(buffer, memory, 0)
                 .map_err(|e| Error::Backend(format!("绑定 staging 内存失败：{e}")))?;
-            *staging = Some(Staging { buffer, memory, cap });
+            // 持久映射：只 map 一次，后续读写直接用指针，避免反复 TLB 填充。
+            let mapped = device
+                .map_memory(memory, 0, cap as u64, vk::MemoryMapFlags::empty())
+                .map_err(|e| Error::Backend(format!("持久 map staging 失败：{e}")))? as usize;
+            *staging = Some(Staging {
+                buffer,
+                memory,
+                cap,
+                mapped,
+            });
         }
         Ok(())
     }
@@ -537,14 +550,13 @@ impl Device for VulkanDevice {
             let mut inner = self.inner.lock().expect("锁被污染");
             Self::ensure_staging(&self.device, &self.mem_props, &mut inner.staging, data.len())?;
             let staging = inner.staging.as_ref().expect("刚建好");
-            // SAFETY: staging 是 HOST_VISIBLE|HOST_COHERENT，写完立即解映射。
+            // SAFETY: staging 是持久映射的 HOST_VISIBLE|HOST_COHERENT 内存。
             unsafe {
-                let ptr = self
-                    .device
-                    .map_memory(staging.memory, 0, data.len() as u64, vk::MemoryMapFlags::empty())
-                    .map_err(|e| Error::Backend(format!("map staging 失败：{e}")))?;
-                std::ptr::copy_nonoverlapping(data.as_ptr(), ptr as *mut u8, data.len());
-                self.device.unmap_memory(staging.memory);
+                std::ptr::copy_nonoverlapping(
+                    data.as_ptr(),
+                    staging.mapped as *mut u8,
+                    data.len(),
+                );
             }
             staging.buffer
         };
@@ -587,13 +599,9 @@ impl Device for VulkanDevice {
             let mut inner = self.inner.lock().expect("锁被污染");
             Self::ensure_staging(&self.device, &self.mem_props, &mut inner.staging, total)?;
             let staging = inner.staging.as_ref().expect("刚建好");
-            // SAFETY: staging 是 HOST_VISIBLE|HOST_COHERENT，写完立即解映射。
+            // SAFETY: staging 是持久映射的 HOST_VISIBLE|HOST_COHERENT 内存。
             unsafe {
-                let ptr = self
-                    .device
-                    .map_memory(staging.memory, 0, total as u64, vk::MemoryMapFlags::empty())
-                    .map_err(|e| Error::Backend(format!("map staging 失败：{e}")))?;
-                let base = ptr as *mut u8;
+                let base = staging.mapped as *mut u8;
                 for ((_, data), (_, offset, _)) in items.iter().zip(&plan) {
                     std::ptr::copy_nonoverlapping(
                         data.as_ptr(),
@@ -601,7 +609,6 @@ impl Device for VulkanDevice {
                         data.len(),
                     );
                 }
-                self.device.unmap_memory(staging.memory);
             }
             staging.buffer
         };
@@ -639,14 +646,9 @@ impl Device for VulkanDevice {
         // 2) 从 staging 读回（HOST_CACHED|HOST_COHERENT，可直接读）
         let inner = self.inner.lock().expect("锁被污染");
         let staging = inner.staging.as_ref().expect("刚建好");
-        // SAFETY: submit_copy 已等待完成。
+        // SAFETY: submit_copy 已等待完成；staging 是持久映射。
         unsafe {
-            let ptr = self
-                .device
-                .map_memory(staging.memory, 0, len as u64, vk::MemoryMapFlags::empty())
-                .map_err(|e| Error::Backend(format!("map staging 失败：{e}")))?;
-            std::ptr::copy_nonoverlapping(ptr as *const u8, out.as_mut_ptr(), len);
-            self.device.unmap_memory(staging.memory);
+            std::ptr::copy_nonoverlapping(staging.mapped as *const u8, out.as_mut_ptr(), len);
         }
         Ok(out)
     }
@@ -888,6 +890,7 @@ impl Drop for VulkanDevice {
                 self.device.free_memory(chunk.memory, None);
             }
             if let Some(staging) = inner.staging.take() {
+                self.device.unmap_memory(staging.memory);
                 self.device.destroy_buffer(staging.buffer, None);
                 self.device.free_memory(staging.memory, None);
             }
