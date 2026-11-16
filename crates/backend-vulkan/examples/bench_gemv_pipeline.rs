@@ -1,16 +1,19 @@
-//! 批处理对真实 GEMV 的影响：单次提交 vs 连续累积后一次提交。
+//! 批处理口径下 trit vs int8：把两种精度放进同一条提交曲线。
 //!
-//! `bench_overhead` 显示最小负载下「dispatch + sync」固定开销约 50~60 µs，而
-//! GEMV（M=K=4096，权重 4.2 MB）理论计算只要约 23 µs——固定开销占大头。
+//! 背景：现有所有 bench 都是「dispatch + sync」配对，每次付约 50~60 µs 的
+//! 提交开销（`bench_overhead` 已分解）。而 LLM 推理是连续多步、不会每步同步。
+//! 若只测单次口径，trit 与 int8 都被同一笔固定开销稀释，比值会失真。
 //!
-//! 但命令是累积提交的（P1 批处理）：连续 N 次 dispatch 只付一次提交开销。
-//! 本 bench 量化这个摊薄效应，回答「该优化单次提交，还是该改 API 形态」。
+//! 本 bench 对两种精度同时跑 N = 1/4/16/32/64 的批处理曲线，给出：
+//!   - 各自每次摊薄时间
+//!   - trit 相对 int8 的加速比随 N 的变化
 
 use gpulib_core::{BindingKind, Buffer, Device, Kernel, KernelSource};
 use gpulib_vulkan::VulkanDevice;
 use std::time::Instant;
 
 const GEMV_TRIT_SPV: &[u8] = include_bytes!("../../../kernels/gemv_trit.spv");
+const GEMV_I8_SPV: &[u8] = include_bytes!("../../../kernels/gemv_i8.spv");
 
 fn spv_words(bytes: &[u8]) -> Vec<u32> {
     bytes
@@ -45,33 +48,38 @@ fn u32s_bytes(v: &[u32]) -> Vec<u8> {
     v.iter().flat_map(|x| x.to_le_bytes()).collect()
 }
 
+fn f32s_bytes(v: &[f32]) -> Vec<u8> {
+    v.iter().flat_map(|x| x.to_le_bytes()).collect()
+}
+
 fn main() {
     let dev = VulkanDevice::new().expect("创建设备");
     println!("设备：{}", dev.name());
 
     let (m, k) = (4096usize, 4096usize);
-    let words = m * k / 32;
+    let groups = [(m as u32).div_ceil(256), 1, 1];
 
-    // 三值权重：pos/neg 双位平面（与 bench_gemv 的双数组路径一致）
-    let wpos = vec![0x5555_5555u32; words];
-    let wneg = vec![0u32; words];
+    // ---------------- 三值（双位平面，4.2 MB）----------------
+    let tw = m * k / 32;
+    let wpos = vec![0x5555_5555u32; tw];
+    let wneg = vec![0u32; tw];
     let xw = k / 32;
     let xpos = vec![0x5555_5555u32; xw];
     let xneg = vec![0u32; xw];
 
-    let mk = |data: &[u32]| {
+    let mk_u32 = |data: &[u32]| {
         let b = dev.create_buffer(data.len() * 4).expect("buf");
         dev.upload(b, &u32s_bytes(data)).expect("上传");
         b
     };
-    let b_wpos = mk(&wpos);
-    let b_wneg = mk(&wneg);
-    let b_xpos = mk(&xpos);
-    let b_xneg = mk(&xneg);
-    let b_y = dev.create_buffer(m * 4).expect("y");
-    let b_p = params_buf(&dev, m as u32, k as u32);
+    let b_wpos = mk_u32(&wpos);
+    let b_wneg = mk_u32(&wneg);
+    let b_xpos = mk_u32(&xpos);
+    let b_xneg = mk_u32(&xneg);
+    let b_y_trit = dev.create_buffer(m * 4).expect("y");
+    let b_p_trit = params_buf(&dev, m as u32, k as u32);
 
-    let pipe = dev
+    let trit_pipe = dev
         .compile(&Kernel {
             source: KernelSource::SpirV(spv_words(GEMV_TRIT_SPV)),
             entry: "main".to_string(),
@@ -86,41 +94,79 @@ fn main() {
             ],
         })
         .expect("编译 gemv_trit");
-    let groups = [(m as u32).div_ceil(256), 1, 1];
 
-    // 基线：单次 dispatch + sync
-    let t1 = bench(30, || {
-        dev.dispatch(pipe, &[b_wpos, b_wneg, b_xpos, b_xneg, b_y, b_p], groups)
-            .expect("派发");
-        dev.sync().expect("同步");
-    });
+    // ---------------- int8（16.8 MB）----------------
+    let iw = m * k / 4;
+    let w_i8 = vec![0x0101_0101u32; iw];
+    let b_w_i8 = mk_u32(&w_i8);
+    let x_f32 = vec![1.0f32; k];
+    let b_x_f32 = dev.create_buffer(k * 4).expect("x");
+    dev.upload(b_x_f32, &f32s_bytes(&x_f32)).expect("上传 x");
+    let b_y_i8 = dev.create_buffer(m * 4).expect("y");
+    let b_p_i8 = params_buf(&dev, m as u32, k as u32);
 
-    println!("\nGEMV M={m} K={k}（权重 {:.1} MB，三值双位平面）", words as f64 * 8.0 / 1e6);
-    println!("  单次 dispatch + sync：{:>8.2} µs", t1 * 1e6);
+    let i8_pipe = dev
+        .compile(&Kernel {
+            source: KernelSource::SpirV(spv_words(GEMV_I8_SPV)),
+            entry: "main".to_string(),
+            workgroup: [256, 1, 1],
+            bindings: vec![
+                BindingKind::Storage,
+                BindingKind::Storage,
+                BindingKind::Storage,
+                BindingKind::Uniform,
+            ],
+        })
+        .expect("编译 gemv_i8");
 
-    // 批量：N 次 dispatch 累积，最后提交一次
-    println!("\n  批量（命令累积，一次提交）");
-    println!("   N  |   总时间   | 摊薄每次 | 相对单次");
-    for &n in &[4usize, 16, 32, 64] {
-        let t = bench(15, || {
+    let run_trit = |n: usize| {
+        bench(15, || {
             for _ in 0..n {
-                dev.dispatch(pipe, &[b_wpos, b_wneg, b_xpos, b_xneg, b_y, b_p], groups)
-                    .expect("派发");
+                dev.dispatch(
+                    trit_pipe,
+                    &[b_wpos, b_wneg, b_xpos, b_xneg, b_y_trit, b_p_trit],
+                    groups,
+                )
+                .expect("派发 trit");
             }
             dev.sync().expect("同步");
-        });
-        let per = t * 1e6 / n as f64;
+        })
+    };
+    let run_i8 = |n: usize| {
+        bench(15, || {
+            for _ in 0..n {
+                dev.dispatch(i8_pipe, &[b_w_i8, b_x_f32, b_y_i8, b_p_i8], groups)
+                    .expect("派发 int8");
+            }
+            dev.sync().expect("同步");
+        })
+    };
+
+    println!(
+        "\nGEMV M={m} K={k}｜trit 权重 {:.1} MB（2 bit/参数），int8 权重 {:.1} MB（8 bit/参数）",
+        tw as f64 * 8.0 / 1e6,
+        iw as f64 * 4.0 / 1e6
+    );
+    println!("\n  N  |  trit µs/次 | int8 µs/次 | 加速比 | trit 相对自身单次");
+    println!(" ----|------------|------------|--------|-------------------");
+
+    let mut base_trit = 0.0f64;
+    for (idx, &n) in [1usize, 4, 16, 32, 64].iter().enumerate() {
+        let t_trit = run_trit(n) * 1e6 / n as f64;
+        let t_i8 = run_i8(n) * 1e6 / n as f64;
+        if idx == 0 {
+            base_trit = t_trit;
+        }
         println!(
-            "  {:>3} | {:>8.1} µs | {:>7.2} µs | {:>5.2}×",
+            " {:>3} | {:>10.2} | {:>10.2} | {:>5.2}× | {:>5.2}×",
             n,
-            t * 1e6,
-            per,
-            t1 * 1e6 / per
+            t_trit,
+            t_i8,
+            t_i8 / t_trit,
+            base_trit / t_trit
         );
     }
 
-    println!(
-        "\n  理论计算时间（4.2 MB / 185 GB/s 上界）：约 {:.1} µs",
-        4.2e6 / 185e9 * 1e6
-    );
+    println!("\n  理论（按 185 GB/s 上界）：trit {:.1} µs/次，int8 {:.1} µs/次",
+        4.2e6 / 185e9 * 1e6, 16.8e6 / 185e9 * 1e6);
 }
