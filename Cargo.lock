@@ -258,6 +258,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "gpulib-metal"
+version = "0.1.0"
+dependencies = [
+ "gpulib-core",
+]
+
+[[package]]
 name = "gpulib-vulkan"
 version = "0.1.0"
 dependencies = [

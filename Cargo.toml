@@ -4,6 +4,7 @@ members = [
     "crates/core",
     "crates/backend-vulkan",
     "crates/backend-cann",
+    "crates/backend-metal",
 ]
 
 [workspace.package]
