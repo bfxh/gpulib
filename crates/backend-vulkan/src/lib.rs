@@ -39,6 +39,10 @@ struct Inner {
     cmd_buf: vk::CommandBuffer,
     /// 上传/回读用的 host-visible 中转（对应 gpu.rs 里的 staging 模式）。
     staging: Option<Staging>,
+    /// descriptor set 按 buffer 组合缓存（P1：不再每次 dispatch 分配/释放）。
+    set_cache: HashMap<Vec<u64>, vk::DescriptorSet>,
+    /// 命令缓冲是否正在累积（P1 批处理：多次 dispatch 一次 submit）。
+    cmd_open: bool,
     next_id: u64,
 }
 
@@ -156,6 +160,8 @@ impl VulkanDevice {
             cmd_pool,
             cmd_buf: cmd_bufs[0],
             staging: None,
+            set_cache: HashMap::new(),
+            cmd_open: false,
             next_id: 1,
         })
     }
@@ -232,6 +238,8 @@ impl VulkanDevice {
 
     /// 提交一次 buffer→buffer 拷贝并等待完成（同步）。
     fn submit_copy(&self, src: vk::Buffer, dst: vk::Buffer, len: u64) -> Result<()> {
+        // 先提交累积的 dispatch，避免命令缓冲状态冲突。
+        self.flush()?;
         let inner = self.inner.lock().expect("锁被污染");
         let cmd = inner.cmd_buf;
         // SAFETY: 命令缓冲复用前都已等待上一次提交完成。
@@ -482,7 +490,7 @@ impl Device for VulkanDevice {
     }
 
     fn dispatch(&self, pipeline: PipelineId, buffers: &[Buffer], groups: [u32; 3]) -> Result<()> {
-        let inner = self.inner.lock().expect("锁被污染");
+        let mut inner = self.inner.lock().expect("锁被污染");
         let Some(pipe) = inner.pipelines.get(&pipeline.0) else {
             return Err(Error::Invalid(format!("未知 pipeline id {}", pipeline.0)));
         };
@@ -493,64 +501,72 @@ impl Device for VulkanDevice {
                 buffers.len()
             )));
         }
-        let (vk_pipeline, vk_layout, vk_set_layout, vk_cmd, vk_desc_pool) = (
-            pipe.pipeline,
-            pipe.layout,
-            pipe.set_layout,
-            inner.cmd_buf,
-            inner.desc_pool,
-        );
+        let (vk_pipeline, vk_layout, vk_cmd) = (pipe.pipeline, pipe.layout, inner.cmd_buf);
 
-        // 收集每个 buffer 的句柄（需要先确认都存在）。
+        // 收集 buffer 句柄，并生成缓存键（buffer id 列表）。
         let mut vk_buffers = Vec::with_capacity(buffers.len());
+        let mut key = Vec::with_capacity(buffers.len());
         for b in buffers {
             let gpu = inner
                 .buffers
                 .get(&b.id.0)
                 .ok_or_else(|| Error::Invalid(format!("未知 buffer id {}", b.id.0)))?;
             vk_buffers.push(gpu.buffer);
+            key.push(b.id.0);
         }
 
-        // SAFETY: 全部句柄来自本 device；命令缓冲在提交前被重新记录。
+        // SAFETY: 句柄都来自本 device；命令累积到 sync/flush 才提交。
         unsafe {
-            let set_layouts = [vk_set_layout];
-            let alloc = vk::DescriptorSetAllocateInfo::default()
-                .descriptor_pool(vk_desc_pool)
-                .set_layouts(&set_layouts);
-            let sets = self
-                .device
-                .allocate_descriptor_sets(&alloc)
-                .map_err(|e| Error::Backend(format!("分配 descriptor set 失败：{e}")))?;
-            let set = sets[0];
+            // P1：descriptor set 按 buffer 组合缓存，不再每次分配/释放。
+            let set = match inner.set_cache.get(&key) {
+                Some(set) => *set,
+                None => {
+                    let set_layouts = [pipe.set_layout];
+                    let alloc = vk::DescriptorSetAllocateInfo::default()
+                        .descriptor_pool(inner.desc_pool)
+                        .set_layouts(&set_layouts);
+                    let sets = self
+                        .device
+                        .allocate_descriptor_sets(&alloc)
+                        .map_err(|e| Error::Backend(format!("分配 descriptor set 失败：{e}")))?;
+                    let set = sets[0];
+                    let infos: Vec<vk::DescriptorBufferInfo> = vk_buffers
+                        .iter()
+                        .map(|b| {
+                            vk::DescriptorBufferInfo::default()
+                                .buffer(*b)
+                                .offset(0)
+                                .range(vk::WHOLE_SIZE)
+                        })
+                        .collect();
+                    let writes: Vec<vk::WriteDescriptorSet> = (0..vk_buffers.len())
+                        .map(|i| {
+                            vk::WriteDescriptorSet::default()
+                                .dst_set(set)
+                                .dst_binding(i as u32)
+                                .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
+                                .buffer_info(&infos[i..i + 1])
+                        })
+                        .collect();
+                    self.device.update_descriptor_sets(&writes, &[]);
+                    inner.set_cache.insert(key, set);
+                    set
+                }
+            };
 
-            let infos: Vec<vk::DescriptorBufferInfo> = vk_buffers
-                .iter()
-                .map(|b| {
-                    vk::DescriptorBufferInfo::default()
-                        .buffer(*b)
-                        .offset(0)
-                        .range(vk::WHOLE_SIZE)
-                })
-                .collect();
-            let writes: Vec<vk::WriteDescriptorSet> = (0..vk_buffers.len())
-                .map(|i| {
-                    vk::WriteDescriptorSet::default()
-                        .dst_set(set)
-                        .dst_binding(i as u32)
-                        .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
-                        .buffer_info(&infos[i..i + 1])
-                })
-                .collect();
-            self.device.update_descriptor_sets(&writes, &[]);
-
+            // P1：命令批处理——第一次 dispatch 时 begin，之后持续累积。
+            if !inner.cmd_open {
+                self.device
+                    .reset_command_buffer(vk_cmd, vk::CommandBufferResetFlags::empty())
+                    .map_err(|e| Error::Backend(format!("重置命令缓冲失败：{e}")))?;
+                let begin = vk::CommandBufferBeginInfo::default();
+                self.device
+                    .begin_command_buffer(vk_cmd, &begin)
+                    .map_err(|e| Error::Backend(format!("begin_command_buffer 失败：{e}")))?;
+                inner.cmd_open = true;
+            }
             self.device
-                .reset_command_buffer(vk_cmd, vk::CommandBufferResetFlags::empty())
-                .map_err(|e| Error::Backend(format!("重置命令缓冲失败：{e}")))?;
-            let begin = vk::CommandBufferBeginInfo::default();
-            self.device
-                .begin_command_buffer(vk_cmd, &begin)
-                .map_err(|e| Error::Backend(format!("begin_command_buffer 失败：{e}")))?;
-            self.device.cmd_bind_pipeline(vk_cmd, vk::PipelineBindPoint::COMPUTE, vk_pipeline);
+                .cmd_bind_pipeline(vk_cmd, vk::PipelineBindPoint::COMPUTE, vk_pipeline);
             self.device.cmd_bind_descriptor_sets(
                 vk_cmd,
                 vk::PipelineBindPoint::COMPUTE,
@@ -561,24 +577,42 @@ impl Device for VulkanDevice {
             );
             self.device.cmd_dispatch(vk_cmd, groups[0], groups[1], groups[2]);
 
-            // dispatch 后加一道屏障，保证后续 host 读取可见（P0 保守做法）。
+            // dispatch 之间加屏障，保证下一个 kernel 看到上一次的写入。
             let barrier = vk::MemoryBarrier::default()
                 .src_access_mask(vk::AccessFlags::SHADER_WRITE)
-                .dst_access_mask(vk::AccessFlags::HOST_READ);
+                .dst_access_mask(vk::AccessFlags::SHADER_READ | vk::AccessFlags::SHADER_WRITE);
             self.device.cmd_pipeline_barrier(
                 vk_cmd,
                 vk::PipelineStageFlags::COMPUTE_SHADER,
-                vk::PipelineStageFlags::HOST,
+                vk::PipelineStageFlags::COMPUTE_SHADER,
                 vk::DependencyFlags::empty(),
                 &[barrier],
                 &[],
                 &[],
             );
-            self.device
-                .end_command_buffer(vk_cmd)
-                .map_err(|e| Error::Backend(format!("end_command_buffer 失败：{e}")))?;
+        }
+        Ok(())
+    }
 
-            let cmds = [vk_cmd];
+    fn sync(&self) -> Result<()> {
+        self.flush()
+    }
+}
+
+impl VulkanDevice {
+    /// 提交并等待累积的命令（P1：多次 dispatch 一次 submit）。
+    fn flush(&self) -> Result<()> {
+        let mut inner = self.inner.lock().expect("锁被污染");
+        if !inner.cmd_open {
+            return Ok(());
+        }
+        let cmd = inner.cmd_buf;
+        // SAFETY: 命令缓冲处于 recording 状态，end 后提交并等待。
+        unsafe {
+            self.device
+                .end_command_buffer(cmd)
+                .map_err(|e| Error::Backend(format!("end_command_buffer 失败：{e}")))?;
+            let cmds = [cmd];
             let submit = vk::SubmitInfo::default().command_buffers(&cmds);
             let fence_info = vk::FenceCreateInfo::default();
             let fence = self
@@ -592,22 +626,15 @@ impl Device for VulkanDevice {
                 .wait_for_fences(&[fence], true, u64::MAX)
                 .map_err(|e| Error::Backend(format!("等待 fence 失败：{e}")))?;
             self.device.destroy_fence(fence, None);
-
-            // 归还 descriptor set（池带 FREE_DESCRIPTOR_SET）。
-            let _ = self.device.free_descriptor_sets(vk_desc_pool, &[set]);
         }
+        inner.cmd_open = false;
         Ok(())
-    }
-
-    fn sync(&self) -> Result<()> {
-        // SAFETY: 设备已创建。
-        unsafe { self.device.device_wait_idle() }
-            .map_err(|e| Error::Backend(format!("device_wait_idle 失败：{e}")))
     }
 }
 
 impl Drop for VulkanDevice {
     fn drop(&mut self) {
+        let _ = self.flush();
         // SAFETY: 先等设备空闲，再按创建的反序销毁全部对象。
         unsafe {
             let _ = self.device.device_wait_idle();
