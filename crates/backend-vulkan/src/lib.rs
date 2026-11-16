@@ -643,12 +643,32 @@ impl Device for VulkanDevice {
         };
         self.submit_copy(src, staging_buffer, len as u64)?;
 
-        // 2) 从 staging 读回（HOST_CACHED|HOST_COHERENT，可直接读）
+        // 2) 从 staging 读回：多线程 memcpy
+        //    单线程对大块只有 ~3 GB/s（67 MB 需 22 ms），按 1 MB 粒度切给多条线程。
         let inner = self.inner.lock().expect("锁被污染");
         let staging = inner.staging.as_ref().expect("刚建好");
-        // SAFETY: submit_copy 已等待完成；staging 是持久映射。
+        let src_addr = staging.mapped;
+        let out_addr = out.as_mut_ptr() as usize;
+        let nthreads = (len / (1 << 20)).clamp(1, 4);
+        let chunk = len.div_ceil(nthreads);
+        // SAFETY: 各线程写 out 的不重叠区间；staging 是持久映射的只读源，提交已完成。
         unsafe {
-            std::ptr::copy_nonoverlapping(staging.mapped as *const u8, out.as_mut_ptr(), len);
+            std::thread::scope(|scope| {
+                for t in 0..nthreads {
+                    let off = t * chunk;
+                    if off >= len {
+                        break;
+                    }
+                    let size = (len - off).min(chunk);
+                    scope.spawn(move || {
+                        std::ptr::copy_nonoverlapping(
+                            (src_addr + off) as *const u8,
+                            (out_addr + off) as *mut u8,
+                            size,
+                        );
+                    });
+                }
+            });
         }
         Ok(out)
     }
