@@ -170,7 +170,11 @@ pub mod op {
     pub const EXECUTION_MODE: u16 = 16;
     pub const CAPABILITY: u16 = 17;
     pub const TYPE_VOID: u16 = 19;
+    pub const TYPE_BOOL: u16 = 20;
     pub const TYPE_INT: u16 = 21;
+    pub const TYPE_FLOAT: u16 = 22;
+    pub const TYPE_IMAGE: u16 = 25;
+    pub const TYPE_SAMPLED_IMAGE: u16 = 27;
     pub const TYPE_VECTOR: u16 = 23;
     pub const TYPE_ARRAY: u16 = 28;
     pub const TYPE_STRUCT: u16 = 30;
@@ -186,6 +190,7 @@ pub mod op {
 
     // ---- 数据流分析需要的结果位置信息 ----
     pub const TYPE_POINTER: u16 = 32;
+    pub const TYPE_FUNCTION: u16 = 33;
     pub const FUNCTION_PARAMETER: u16 = 55;
     pub const ACCESS_CHAIN: u16 = 65;
     pub const COMPOSITE_EXTRACT: u16 = 81;

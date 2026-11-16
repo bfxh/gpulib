@@ -17,6 +17,7 @@
 
 pub mod binary;
 pub mod dataflow;
+pub mod types;
 pub mod rewrite;
 
 use naga::back::spv;
