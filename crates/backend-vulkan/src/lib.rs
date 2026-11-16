@@ -11,9 +11,11 @@ use std::sync::Mutex;
 
 struct GpuBuffer {
     buffer: vk::Buffer,
-    /// 在所属内存块内的偏移（内存池子分配）。
-    #[allow(dead_code)]
+    /// 所属内存块索引与块内偏移（内存池子分配）。
+    chunk: usize,
     offset: u64,
+    /// 对齐后实际占用（归还到空闲列表时用）。
+    alloc_size: u64,
     len: usize,
 }
 
@@ -23,6 +25,8 @@ struct MemoryChunk {
     size: u64,
     used: u64,
     mem_type: u32,
+    /// 空闲区间 `(offset, size)`，按 offset 排序；分配时首次适配。
+    free: Vec<(u64, u64)>,
 }
 
 struct Pipeline {
@@ -199,22 +203,44 @@ impl VulkanDevice {
     ///
     /// P2 的取舍：只 bump 不回收（buffer 被 destroy 后空间仍留在块里）。
     /// 对训练循环这种「同一批形状反复申请/释放」的负载足够；真正需要回收时再加 free list。
+    /// 从内存池分配：先空闲列表首次适配，再 bump，最后新建块。
+    /// 返回 `(块索引, 块内偏移, 对齐后大小)`。
     fn pool_alloc(
         device: &ash::Device,
         chunks: &mut Vec<MemoryChunk>,
         size: u64,
         alignment: u64,
         mem_type: u32,
-    ) -> Result<(vk::DeviceMemory, u64)> {
+    ) -> Result<(usize, u64, u64)> {
         let align = alignment.max(256);
         let need = size.div_ceil(align) * align;
-        for chunk in chunks.iter_mut() {
+
+        // 1) 空闲列表首次适配（回收后再分配）
+        for (idx, chunk) in chunks.iter_mut().enumerate() {
+            if chunk.mem_type != mem_type {
+                continue;
+            }
+            if let Some(pos) = chunk.free.iter().position(|(_, len)| *len >= need) {
+                let (offset, len) = chunk.free.remove(pos);
+                let rest = len - need;
+                if rest > 0 {
+                    chunk.free.push((offset + need, rest));
+                    chunk.free.sort_by_key(|(o, _)| *o);
+                }
+                return Ok((idx, offset, need));
+            }
+        }
+
+        // 2) 已有块 bump
+        for (idx, chunk) in chunks.iter_mut().enumerate() {
             if chunk.mem_type == mem_type && chunk.size - chunk.used >= need {
                 let offset = chunk.used;
                 chunk.used += need;
-                return Ok((chunk.memory, offset));
+                return Ok((idx, offset, need));
             }
         }
+
+        // 3) 新建块
         let cap = need.max(64 << 20);
         let alloc = vk::MemoryAllocateInfo::default()
             .allocation_size(cap)
@@ -227,8 +253,29 @@ impl VulkanDevice {
             size: cap,
             used: need,
             mem_type,
+            free: Vec::new(),
         });
-        Ok((memory, 0))
+        Ok((chunks.len() - 1, 0, need))
+    }
+
+    /// 把一段空间归还到所属块的空闲列表，并合并相邻区间。
+    fn pool_free(chunks: &mut [MemoryChunk], chunk: usize, offset: u64, size: u64) {
+        let Some(c) = chunks.get_mut(chunk) else {
+            return;
+        };
+        c.free.push((offset, size));
+        c.free.sort_by_key(|(o, _)| *o);
+        let mut merged: Vec<(u64, u64)> = Vec::with_capacity(c.free.len());
+        for (o, s) in c.free.drain(..) {
+            if let Some((prev_o, prev_s)) = merged.last_mut() {
+                if *prev_o + *prev_s == o {
+                    *prev_s += s;
+                    continue;
+                }
+            }
+            merged.push((o, s));
+        }
+        c.free = merged;
     }
 
     /// 确保 staging 容量 ≥ need（不足则按 2 的幂重建），复用同一块中转。
@@ -414,9 +461,10 @@ impl Device for VulkanDevice {
                     vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT,
                 )
             })?;
-        // P2：从内存池 bump 子分配，不再每个 buffer 一次 vkAllocateMemory。
-        let (memory, offset) =
+        // P2：从内存池子分配（有空闲先复用，否则 bump 或新建块）。
+        let (chunk, offset, alloc_size) =
             Self::pool_alloc(&self.device, &mut inner.chunks, req.size, req.alignment, mem_type)?;
+        let memory = inner.chunks[chunk].memory;
         unsafe { self.device.bind_buffer_memory(buffer, memory, offset) }
             .map_err(|e| Error::Backend(format!("绑定 buffer 内存失败：{e}")))?;
 
@@ -426,7 +474,9 @@ impl Device for VulkanDevice {
             id,
             GpuBuffer {
                 buffer,
+                chunk,
                 offset,
+                alloc_size,
                 len,
             },
         );
@@ -439,8 +489,9 @@ impl Device for VulkanDevice {
     fn destroy_buffer(&self, buffer: Buffer) -> Result<()> {
         let mut inner = self.inner.lock().expect("锁被污染");
         if let Some(gpu) = inner.buffers.remove(&buffer.id.0) {
-            // SAFETY: 句柄由这个 buffer 独占；显存由 chunk 持有，不单独 free。
+            // SAFETY: 句柄由这个 buffer 独占；空间归还到内存池的空闲列表。
             unsafe { self.device.destroy_buffer(gpu.buffer, None) };
+            Self::pool_free(&mut inner.chunks, gpu.chunk, gpu.offset, gpu.alloc_size);
         }
         // 引用该 buffer 的 descriptor set 必须失效，否则会悬垂。
         let mut stale = Vec::new();
