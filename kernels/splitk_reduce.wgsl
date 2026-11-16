@@ -16,6 +16,7 @@ const S: u32 = 4u;
 
 @compute @workgroup_size(256)
 fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let S = p.pad; // 与主 kernel 一致
     let t = gid.x;
     if (t >= p.m * p.batch) {
         return;

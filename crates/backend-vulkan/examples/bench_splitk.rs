@@ -23,12 +23,12 @@ fn spv_words(bytes: &[u8]) -> Vec<u32> {
         .collect()
 }
 
-fn params_buf(dev: &VulkanDevice, m: u32, k: u32, batch: u32) -> Buffer {
+fn params_buf(dev: &VulkanDevice, m: u32, k: u32, batch: u32, s: u32) -> Buffer {
     let mut b = Vec::with_capacity(16);
     b.extend_from_slice(&m.to_le_bytes());
     b.extend_from_slice(&k.to_le_bytes());
     b.extend_from_slice(&batch.to_le_bytes());
-    b.extend_from_slice(&0u32.to_le_bytes());
+    b.extend_from_slice(&s.to_le_bytes()); // pad 字段复用为 S
     let buf = dev.create_buffer(16).expect("params");
     dev.upload(buf, &b).expect("上传 params");
     buf
@@ -118,7 +118,7 @@ fn main() {
         let b_y1 = dev.create_buffer(m * batch * 4).expect("y1");
         let b_y2 = dev.create_buffer(m * batch * 4).expect("y2");
         let b_part = dev.create_buffer(m * batch * S * 4).expect("partial");
-        let b_p = params_buf(&dev, m as u32, k as u32, batch as u32);
+        let b_p = params_buf(&dev, m as u32, k as u32, batch as u32, S as u32);
 
         let g_full = [(m as u32).div_ceil(256), 1, 1];
         let g_part = [((m * S) as u32).div_ceil(256), 1, 1];
@@ -151,48 +151,50 @@ fn main() {
 
     // ---- 性能 ----
     println!(
-        "\nGEMM M={m} K={k}｜权重 {:.1} MB｜S={S}",
+        "\nGEMM M={m} K={k}｜权重 {:.1} MB",
         trit_words as f64 * 4.0 / 1e6
     );
-    println!("\n  batch | 单行版    | split-K   | 提升   | 单行 GMAC/s | split-K GMAC/s");
-    println!("  ------|-----------|-----------|--------|-------------|---------------");
+    println!("\n  S  | batch | 单行版    | split-K   | 提升   | split-K GMAC/s");
+    println!("  ---|-------|-----------|-----------|--------|---------------");
 
-    for &batch in &[16usize, 32, 64] {
-        let x = vec![0xAAAA_AAAAu32; batch * words];
-        let b_x = dev.create_buffer(batch * words * 4).expect("x");
-        dev.upload(b_x, &u32s_bytes(&x)).expect("上传 x");
-        let b_y = dev.create_buffer(m * batch * 4).expect("y");
-        let b_part = dev.create_buffer(m * batch * S * 4).expect("partial");
-        let b_p = params_buf(&dev, m as u32, k as u32, batch as u32);
+    for &s in &[1usize, 2, 4, 8, 16] {
+        for &batch in &[64usize] {
+            let x = vec![0xAAAA_AAAAu32; batch * words];
+            let b_x = dev.create_buffer(batch * words * 4).expect("x");
+            dev.upload(b_x, &u32s_bytes(&x)).expect("上传 x");
+            let b_y = dev.create_buffer(m * batch * 4).expect("y");
+            // partial 按最大 S 分配，避免反复创建
+            let b_part = dev.create_buffer(m * batch * 16 * 4).expect("partial");
+            let b_p = params_buf(&dev, m as u32, k as u32, batch as u32, s as u32);
 
-        let g_full = [(m as u32).div_ceil(256), 1, 1];
-        let g_part = [((m * S) as u32).div_ceil(256), 1, 1];
-        let g_red = [((m * batch) as u32).div_ceil(256), 1, 1];
+            let g_full = [(m as u32).div_ceil(256), 1, 1];
+            let g_part = [((m * s) as u32).div_ceil(256), 1, 1];
+            let g_red = [((m * batch) as u32).div_ceil(256), 1, 1];
 
-        let t_full = bench(10, || {
-            dev.dispatch(pipe_full, &[b_w, b_x, b_y, b_p], g_full)
-                .expect("派发");
-            dev.sync().expect("同步");
-        });
-        // split-K：主 + 归约一次同步，模拟真实两段式
-        let t_split = bench(10, || {
-            dev.dispatch(pipe_partial, &[b_w, b_x, b_part, b_p], g_part)
-                .expect("派发主");
-            dev.dispatch(pipe_reduce, &[b_part, b_y, b_p], g_red)
-                .expect("派发归约");
-            dev.sync().expect("同步");
-        });
+            let t_full = bench(10, || {
+                dev.dispatch(pipe_full, &[b_w, b_x, b_y, b_p], g_full)
+                    .expect("派发");
+                dev.sync().expect("同步");
+            });
+            let t_split = bench(10, || {
+                dev.dispatch(pipe_partial, &[b_w, b_x, b_part, b_p], g_part)
+                    .expect("派发主");
+                dev.dispatch(pipe_reduce, &[b_part, b_y, b_p], g_red)
+                    .expect("派发归约");
+                dev.sync().expect("同步");
+            });
 
-        let macs = (m * k * batch) as f64;
-        println!(
-            "  {:>5} | {:>6.3} ms | {:>6.3} ms | {:>5.2}× | {:>11.0} | {:>13.0}",
-            batch,
-            t_full * 1e3,
-            t_split * 1e3,
-            t_full / t_split,
-            macs / t_full / 1e9,
-            macs / t_split / 1e9
-        );
+            let macs = (m * k * batch) as f64;
+            println!(
+                "  {:>2} | {:>5} | {:>6.3} ms | {:>6.3} ms | {:>5.2}× | {:>13.0}",
+                s,
+                batch,
+                t_full * 1e3,
+                t_split * 1e3,
+                t_full / t_split,
+                macs / t_split / 1e9
+            );
+        }
     }
 
     println!("\n  参照：不读激活的上限约 1658 GMAC/s");

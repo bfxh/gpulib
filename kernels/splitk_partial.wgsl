@@ -19,10 +19,10 @@ struct P {
 
 const POS_MASK: u32 = 0xAAAAAAAAu;
 const NEG_MASK: u32 = 0x55555555u;
-const S: u32 = 4u; // K 维切分份数
 
 @compute @workgroup_size(256)
 fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let S = p.pad; // K 维切分份数，运行时指定（复用 pad 字段）
     let t = gid.x;
     if (t >= p.m * S) {
         return;
