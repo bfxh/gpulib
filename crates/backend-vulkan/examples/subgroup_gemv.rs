@@ -46,7 +46,7 @@ const K: usize = 4096;
 const WORDS: usize = K / 32; // 128
 const PER_THREAD: usize = WORDS / 32; // 4
 
-fn build_spv() -> Vec<u32> {
+fn build_spv(readonly: bool) -> Vec<u32> {
     let mut module = Module::default();
 
     let u32s = Scalar {
@@ -214,8 +214,6 @@ fn build_spv() -> Vec<u32> {
         };
         let v_wp = rd(&mut f, g_wpos, woff);
         let v_wn = rd(&mut f, g_wneg, woff);
-        let v_xp = rd(&mut f, g_xpos, xoff);
-        let v_xn = rd(&mut f, g_xneg, xoff);
 
         let popc = |f: &mut Function, a, b| {
             let and = f.expressions.append(
@@ -246,14 +244,56 @@ fn build_spv() -> Vec<u32> {
             )
         };
 
-        let p1 = popc(&mut f, v_wp, v_xp);
-        let p2 = popc(&mut f, v_wn, v_xn);
-        let p3 = popc(&mut f, v_wp, v_xn);
-        let p4 = popc(&mut f, v_wn, v_xp);
-
-        let s1 = bin(&mut f, BinaryOperator::Add, p1, p2);
-        let s2 = bin(&mut f, BinaryOperator::Subtract, s1, p3);
-        let s3 = bin(&mut f, BinaryOperator::Subtract, s2, p4);
+        // readonly 变体：只读权重做 2 次 popc，用来分辨访存与 ALU 谁是瓶颈
+        let s3 = if readonly {
+            let m1 = f.expressions.append(
+                Expression::Math {
+                    fun: MathFunction::CountOneBits,
+                    arg: v_wp,
+                    arg1: None,
+                    arg2: None,
+                    arg3: None,
+                },
+                Default::default(),
+            );
+            let m2 = f.expressions.append(
+                Expression::Math {
+                    fun: MathFunction::CountOneBits,
+                    arg: v_wn,
+                    arg1: None,
+                    arg2: None,
+                    arg3: None,
+                },
+                Default::default(),
+            );
+            let a1 = f.expressions.append(
+                Expression::As {
+                    expr: m1,
+                    kind: ScalarKind::Sint,
+                    convert: None,
+                },
+                Default::default(),
+            );
+            let a2 = f.expressions.append(
+                Expression::As {
+                    expr: m2,
+                    kind: ScalarKind::Sint,
+                    convert: None,
+                },
+                Default::default(),
+            );
+            bin(&mut f, BinaryOperator::Subtract, a1, a2)
+        } else {
+            let v_xp = rd(&mut f, g_xpos, xoff);
+            let v_xn = rd(&mut f, g_xneg, xoff);
+            let p1 = popc(&mut f, v_wp, v_xp);
+            let p2 = popc(&mut f, v_wn, v_xn);
+            let p3 = popc(&mut f, v_wp, v_xn);
+            let p4 = popc(&mut f, v_wn, v_xp);
+            let s1 = bin(&mut f, BinaryOperator::Add, p1, p2);
+            let s2 = bin(&mut f, BinaryOperator::Subtract, s1, p3);
+            bin(&mut f, BinaryOperator::Subtract, s2, p4)
+        };
 
         acc = Some(match acc {
             None => s3,
@@ -326,7 +366,7 @@ fn build_spv() -> Vec<u32> {
 }
 
 fn main() {
-    let words = build_spv();
+    let words = build_spv(false);
     println!("✓ 生成 warp 协作 GEMV 的 SPIR-V：{} 字", words.len());
 
     let dev = VulkanDevice::new().expect("创建设备");
@@ -460,6 +500,41 @@ fn main() {
         weight_mb / (t / 1e6) / 1e3,
         weight_mb
     );
-    println!("  对比：现有双数组 33.67 µs / 124.6 GB/s｜纯读上界 192.6 GB/s");
-    println!("  理论：{:.1} µs", weight_mb / 192.6 * 1e3);
+    println!("  对比：现有双数组 33.67 µs / 124.6 GB/s｜真实纯读上界 902.2 GB/s");
+    println!("  理论（按 902.2 GB/s）：{:.1} µs", weight_mb / 902.2 * 1e3);
+
+    // ---- 诊断：只读不乘（2 popc/word），分辨访存与 ALU ----
+    let ro_pipe = dev
+        .compile(&Kernel {
+            source: KernelSource::SpirV(build_spv(true)),
+            entry: "main".to_string(),
+            workgroup: [256, 1, 1],
+            bindings: vec![
+                BindingKind::Storage,
+                BindingKind::Storage,
+                BindingKind::Storage,
+                BindingKind::Storage,
+                BindingKind::Storage,
+            ],
+        })
+        .expect("编译 readonly kernel");
+    let t_ro = bench(15, &|| {
+        for _ in 0..n {
+            dev.dispatch(ro_pipe, &[b_wpos, b_wneg, b_xpos, b_xneg, b_y], groups)
+                .expect("派发");
+        }
+        dev.sync().expect("同步");
+    }) * 1e6
+        / n as f64;
+
+    println!(
+        "\n  只读不乘（2 popc/word）：{:.2} µs/次｜{:.1} GB/s",
+        t_ro,
+        weight_mb / (t_ro / 1e6) / 1e3
+    );
+    println!(
+        "  => 4-popc 的 ALU 成本：{:.2} µs（占 {:.1}%）",
+        t - t_ro,
+        (t - t_ro) / t * 100.0
+    );
 }
