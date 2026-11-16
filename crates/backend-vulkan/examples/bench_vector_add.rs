@@ -20,7 +20,7 @@ fn main() {
     let kernel = Kernel {
         source: KernelSource::SpirV(words),
         entry: "main".to_string(),
-        workgroup: [64, 1, 1],
+        workgroup: [256, 1, 1],
         bindings: vec![BindingKind::Storage; 3],
     };
     let pipe = dev.compile(&kernel).expect("编译内核");
@@ -29,7 +29,7 @@ fn main() {
         let ba = dev.create_buffer(n * 4).expect("分配 a");
         let bb = dev.create_buffer(n * 4).expect("分配 b");
         let bo = dev.create_buffer(n * 4).expect("分配 out");
-        let groups = [(n as u32).div_ceil(64), 1, 1];
+        let groups = [(n as u32).div_ceil(256), 1, 1];
 
         for _ in 0..3 {
             dev.dispatch(pipe, &[ba, bb, bo], groups).expect("预热");

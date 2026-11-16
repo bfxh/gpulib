@@ -77,12 +77,12 @@ fn main() {
     let kernel = Kernel {
         source: KernelSource::SpirV(spv),
         entry: "main".to_string(),
-        workgroup: [64, 1, 1],
+        workgroup: [256, 1, 1],
         bindings: vec![BindingKind::Storage; 5],
     };
     let pipe = dev.compile(&kernel).expect("编译 trit_dot");
 
-    let groups = [(words as u32).div_ceil(64), 1, 1];
+    let groups = [(words as u32).div_ceil(256), 1, 1];
     dev.dispatch(pipe, &[b_ap, b_an, b_bp, b_bn, b_out], groups)
         .expect("派发");
     dev.sync().expect("同步");

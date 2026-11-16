@@ -9,7 +9,7 @@
 @group(0) @binding(3) var<storage, read> b_neg: array<u32>;
 @group(0) @binding(4) var<storage, read_write> out: array<i32>;
 
-@compute @workgroup_size(64)
+@compute @workgroup_size(256)
 fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     let i = gid.x;
     if (i >= arrayLength(&a_pos)) {

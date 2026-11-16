@@ -29,12 +29,12 @@ fn main() {
     let kernel = Kernel {
         source: KernelSource::SpirV(words),
         entry: "main".to_string(),
-        workgroup: [64, 1, 1],
+        workgroup: [256, 1, 1],
         bindings: vec![BindingKind::Storage; 3],
     };
     let pipe = dev.compile(&kernel).expect("编译内核");
 
-    let groups = [(n as u32).div_ceil(64), 1, 1];
+    let groups = [(n as u32).div_ceil(256), 1, 1];
     dev.dispatch(pipe, &[ba, bb, bo], groups).expect("派发");
     dev.sync().expect("同步");
 
@@ -45,7 +45,7 @@ fn main() {
             diff += 1;
         }
     }
-    println!("n={n}｜workgroup=64｜groups={groups:?}｜不一致 {diff} 个");
+    println!("n={n}｜workgroup=256｜groups={groups:?}｜不一致 {diff} 个");
     assert_eq!(diff, 0, "vector add 与 CPU 参考不一致");
     println!("P0 验收通过：Vulkan 后端 vector add DIFF = 0");
 }
