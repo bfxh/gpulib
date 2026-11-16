@@ -135,7 +135,7 @@ fn main() {
     let per_img = (w / 16) * (h / 16) * blocks;
     let groups = (per_img * batch) as u32;
 
-    let mut run = |n: usize| {
+    let run = |n: usize| {
         let start = Instant::now();
         for _ in 0..n {
             let mut enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: None });
