@@ -406,11 +406,31 @@ QK^T 的瓶颈取决于一次算多少个 query：
 2. **Q 三值化的精度代价未知**。两边都是三值才能用纯 `popc`，但 attention 对 Q
    敏感，合成数据测不出掉点，必须在真实模型上验证。
 
+### decode 规模实测：4.52×
+
+用真实 decode 形状跑了一次 QK^T（`bench_kv_qk`）：
+
+- Q 1×128，K = 32 heads × 32768 seq × 128 dim
+- M = 1,048,576，d = 128
+- trit 33.6 MB / int8 134.2 MB（都超出 32 MB L2）
+
+| 口径 | int8 | trit | 时间比 |
+|---|---:|---:|---:|
+| 单次 | 0.718 ms | 0.205 ms | 3.51× |
+| 批处理 N=16 | 0.659 ms | 0.146 ms | **4.52×** |
+
+换算到真实 fp16 KV：**4.5~9.0×**。与纯读的 5.49× 基本一致，说明 attention 的
+点积计算没有破坏带宽优势——这是 KV 章节的核心验证。
+
+遗留：trit 侧只跑到 230 GB/s，远低于纯读上界 900 GB/s。`gemv_trit` 每线程读
+一整行的访存模式仍有空间，warp 协作也许还能再提一截。
+
 ### 尚未做的
 
-- decode 规模的 QK^T 实测（seq=32k 量级，验证带宽优势是否兑现）
 - softmax 与 AV：A 是连续值，三进制帮不上，只能靠 KV 读取的带宽收益来摊
 - 完整 attention kernel
+- prefill 阶段的三进制 attention——算术强度 4200 MAC/byte，popc 打不过 fp16 FMA，
+  已知是劣势，不应在那里投入
 
 > 命令：`cargo run --release -p gpulib-vulkan --example bench_kv_bw`
 
