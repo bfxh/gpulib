@@ -355,6 +355,65 @@ acc += popc(wp & xp) + popc(wn & xn) - popc(wp & xn) - popc(wn & xp);
 
 回归测试：`crates/backend-vulkan/tests/trit_layout.rs`。
 
+## KV cache：下一个战场（2026-11-17）
+
+权重侧已经压到底（4.95× / 2.88×）。按 SPARTA 的结论，长上下文时 decode 的瓶颈
+会从权重流量转向 **KV-cache 流量**。这一节量化 KV 侧的空间，并说明为什么三进制
+在 attention 上只在特定阶段有效。
+
+### 带宽空间：5.5~11×
+
+典型 KV 规模（32 层 × 32 头 × 2048 seq × 128 dim = 2.68 亿元素）：
+
+| 格式 | 数据量 |
+|---|---:|
+| int8（对照） | 268 MB |
+| trit（2 bit） | 67 MB |
+
+纯读取（`bench_kv_bw`）：
+
+| 口径 | int8 | trit | 时间比 |
+|---|---:|---:|---:|
+| 单次 | 2.214 ms | 0.486 ms | 4.56× |
+| 批处理 N=32 | 2.174 ms | 0.396 ms | **5.49×** |
+
+批处理口径超过数据量比（4.00×），因为 int8 侧的解包 ALU 更重。换算到真实 fp16
+KV（16 bit，是 int8 的 2 倍数据量），时间比约 **5.5~11×**。
+
+### 但 attention 的算术强度分两个阶段
+
+QK^T 的瓶颈取决于一次算多少个 query：
+
+| 阶段 | Q 形状 | MAC 数 | 读 K | 算术强度 | 瓶颈 |
+|---|---|---:|---:|---:|---|
+| prefill | 2048×128 | 5.4e8 | 64 KB | **4200 MAC/byte** | 算力 |
+| decode | 1×128 | 2.6e5 | 64 KB | **4 MAC/byte** | 带宽 |
+
+本机平衡点约 `11 TMAC/s ÷ 900 GB/s ≈ 12 MAC/byte`。
+
+- **prefill 的 QK^T 极度算力密集**（4200 ≫ 12）：三进制的 popc 路径（实测约
+  2 TMAC/s）打不过 fp16 FMA（约 11 TMAC/s），**三进制在这里是劣势**
+- **decode 的 QK^T 带宽受限**（4 < 12）：这才是三进制 KV 的主场
+
+这正是 SPARTA 说的 **phase-aware**——同一个 attention，两个阶段要用不同策略。
+把 prefill 的数字套到 decode 上会得到完全错误的结论。
+
+### 两个前提，都还没验证
+
+1. **KV 必须超出 L2**。上面的 5.5~11× 是在 268 MB 规模测的。若 KV 只有几 MB、
+   全在 32 MB L2 内，优势会像 GEMV 那次（权重缩到 0.3 MB 后仍是 0.093 ms）一样
+   大幅缩水。
+2. **Q 三值化的精度代价未知**。两边都是三值才能用纯 `popc`，但 attention 对 Q
+   敏感，合成数据测不出掉点，必须在真实模型上验证。
+
+### 尚未做的
+
+- decode 规模的 QK^T 实测（seq=32k 量级，验证带宽优势是否兑现）
+- softmax 与 AV：A 是连续值，三进制帮不上，只能靠 KV 读取的带宽收益来摊
+- 完整 attention kernel
+
+> 命令：`cargo run --release -p gpulib-vulkan --example bench_kv_bw`
+
 ## 为什么不用 NPU（2026-11 实测）
 
 本机另有一块 Intel AI Boost（NPU 3720：INT8 13.11 TOPS、FP16 6.55 TOPS）。
