@@ -611,6 +611,13 @@ q8 输出走 `lower_ptx_q8`（`cvt.rni.s32.f32` + clamp + `st.global.s8`），
 `(a+b)*(a+b)+c` 的全局 load 从 5 条降到 3 条，`tests/fusion_cse_cuda.rs`
 4096 元素 CPU 对照通过。CSE 只复用表达式，不做 tiling 或寄存器压力模型。
 
+通用 SIMT IR（`crates/trit/src/ir.rs`）不再为单个 op 拼 PTX：
+`tests/ir_add_cuda.rs` 用 IR 生成 4096 元素 vector_add，
+`tests/ir_gemm_cuda.rs` 用 IR 生成 33×27×128 ternary GEMM（reduction +
+边界判断），两者都与 CPU 精确一致。IR 生成的是 global 等价版本，暂时
+没有 shared tile / layout inference，因此这轮不写它的性能数字；设计边界见
+`docs/IR.md`。
+
 ### 三值 GEMV PTX
 
 `crates/trit/src/gemv.rs` 把 `y[m] = Σ W[m][k] * x[k]` lowering 成 CUDA PTX。

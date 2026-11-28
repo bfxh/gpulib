@@ -161,6 +161,14 @@ let ptx = expr.lower_ptx("fused_add3", 3)?;
 `(a+b)*(a+b)+c` 的全局 load 从 5 条降到 3 条；
 `fusion_cse_cuda` 4096 元素 CPU 对照通过。
 
+`crates/trit/src/ir.rs` 是更底层的通用 SIMT IR：显式 block/thread 映射、
+`for` / `if`、全局 load/store、U32/I32/F32、`and` / `popc` / `max` / 比较，
+lowering 成一个 PTX entry。它已经能生成任意 pointwise/reduction kernel：
+`tests/ir_add_cuda.rs` 用 IR 生成 4096 元素 vector_add，
+`tests/ir_gemm_cuda.rs` 用 IR 生成 33×27×128 ternary GEMM（含 reduction 和
+边界判断），两条都与 CPU 精确一致。设计边界和下一步见
+[`docs/IR.md`](docs/IR.md)。
+
 `crates/trit/src/gemv.rs` 是三值 GEMV：W/x 都是 pos/neg 双位平面，一个 warp
 处理一行，lane 按 32 步长遍历 words，四次 `popc` 算点积，`shfl.sync.down`
 归约后由 lane0 写 `i32`。`m` / `words` 走 params buffer，不烧进 PTX；
