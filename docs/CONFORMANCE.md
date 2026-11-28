@@ -86,14 +86,14 @@ pwsh scripts/conformance.ps1
   "backend": "trit",
   "git": "8344ce3",
   "cargo": "cargo 1.99.0",
-  "tests": 25,
+  "tests": 26,
   "passed": true,
   "log": "target/conformance-trit.log",
   "finished_at": "2026-11-29T..."
 }
 ```
 
-当前 Trit 25 项 = 14 个 lowering 单元测试 + 1 个 fusion_cuda + 2 个 fusion_q8_cuda + 5 个 conv_fusion_cuda + 3 个原有 dot 测试。
+当前 Trit 26 项 = 14 个 lowering 单元测试 + 1 个 fusion_cuda + 2 个 fusion_q8_cuda + 6 个 conv_fusion_cuda + 3 个原有 dot 测试。
 
 ## 后续
 

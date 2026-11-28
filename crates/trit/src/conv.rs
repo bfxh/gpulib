@@ -1,15 +1,18 @@
 //! 2x 上采样 3×3 conv + scale/bias + affine + ReLU 的 PTX lowering。
 //!
-//! 三个版本：
+//! 四个版本：
 //! - `lower_ptx`：一线程一输出像素，直接读全局内存，正确性基线；
 //! - `lower_ptx_tiled`：16×16 输出 tile，一个 block 一个输出通道，输入 tile
 //!   和该通道权重先搬进 shared memory。128×128 / cout=8 / cin=16 上比 naive
 //!   快 **1.73×**；
 //! - `lower_ptx_tiled_vec4`：一个 block 4 个输出通道，64 个像素线程各算 4 个
 //!   连续输出；4 个输出复用同一条 4 元素输入条带（两次 `ld.shared.v2`），
-//!   12 次 FMA 复用 `%fI0..3`。1024×1024 上比 tiled 快 2.87–3.04×。
+//!   12 次 FMA 复用 `%fI0..3`，输出用 `st.global.v4` 写回。1024×1024 上比
+//!   tiled 快 **2.96×**；
+//! - `lower_ptx_tiled_vec4_oc8`：8 个输出通道、512 线程的备选版；小尺寸略快，
+//!   512 以上因占用率下降慢 7%–16%，默认不用。
 //!
-//! 都还是标量线程映射，没有做更宽的向量 load。
+//! 还没有做 batch 维度、更宽的向量 load 或 Tensor Core。
 //!
 //! 权重布局与 `kernels/conv_tiled.wgsl` 一致：
 //! - `wgt` 是 packed i8，每 4 个权重一个 u32；
@@ -329,6 +332,24 @@ DONE:\n\
     ///
     /// 约束：`h` / `w` 是 16 的倍数，`cout` 是 4 的倍数；shared memory 不超过 48 KB。
     pub fn lower_ptx_tiled_vec4(&self, entry: &str) -> Result<String> {
+        self.lower_ptx_tiled_vec4_impl(entry, 4, 256)
+    }
+
+    /// 生成 8 oc/block 版本：16×16 tile，一个 block 8 个输出通道、512 线程；
+    /// 每个线程仍然算 4 个连续输出。调用方必须用 `workgroup=[512,1,1]` 编译，
+    /// grid 的 z 维为 `cout/8`。
+    ///
+    /// 约束：`h` / `w` 是 16 的倍数，`cout` 是 8 的倍数；shared memory 不超过 48 KB。
+    pub fn lower_ptx_tiled_vec4_oc8(&self, entry: &str) -> Result<String> {
+        self.lower_ptx_tiled_vec4_impl(entry, 8, 512)
+    }
+
+    fn lower_ptx_tiled_vec4_impl(
+        &self,
+        entry: &str,
+        oc_per_block: usize,
+        threads: usize,
+    ) -> Result<String> {
         if !valid_ident(entry) {
             return Err(Error::Invalid(format!(
                 "PTX entry 名非法：{entry}（只允许字母/数字/下划线）"
@@ -341,9 +362,9 @@ DONE:\n\
                 self.h, self.w
             )));
         }
-        if self.cout % 4 != 0 {
+        if self.cout % oc_per_block != 0 {
             return Err(Error::Invalid(format!(
-                "vec4 tiled conv 要求 cout 是 4 的倍数：cout={}",
+                "vec4 tiled conv 要求 cout 是 {oc_per_block} 的倍数：cout={}",
                 self.cout
             )));
         }
@@ -355,7 +376,7 @@ DONE:\n\
         let words = self.words();
         let cin9 = self.cin * 9;
         let total_in = self.cin * TILE_IN;
-        let total_w = 4 * cin9;
+        let total_w = oc_per_block * cin9;
         let shared_in_bytes = total_in * 4;
         let shared_w_bytes = total_w * 4;
         if shared_in_bytes + shared_w_bytes > 48 * 1024 {
@@ -409,7 +430,7 @@ V_LOAD_IN_STORE:\n\
     mul.wide.u32 %rdOff, %rIdx, 4;\n\
     add.u64 %rdTmp, %rdSIn, %rdOff;\n\
     st.shared.f32 [%rdTmp], %fV;\n\
-    add.u32 %rI, %rI, 256;\n\
+    add.u32 %rI, %rI, {threads};\n\
     bra V_LOAD_IN;\n\
 V_LOAD_IN_END:\n",
             total_in = total_in,
@@ -418,6 +439,7 @@ V_LOAD_IN_END:\n",
             ih = ih,
             iw = iw,
             in_plane = ih * iw,
+            threads = threads,
         )
         .expect("写入 vec4 tiled input load");
 
@@ -434,7 +456,7 @@ V_LOAD_W:\n\
     rem.u32 %rShiftN, %rK, 4;\n\
     shl.b32 %rShift, %rShiftN, 3;\n\
     mov.u32 %rOc, %ctaid.z;\n\
-    shl.b32 %rOc, %rOc, 2;\n\
+    mul.lo.u32 %rOc, %rOc, {oc_per_block};\n\
     add.u32 %rOc, %rOc, %rOcLocal;\n\
     mul.lo.u32 %rWordIdx, %rOc, {words};\n\
     add.u32 %rWordIdx, %rWordIdx, %rWordOff;\n\
@@ -447,12 +469,14 @@ V_LOAD_W:\n\
     mul.wide.u32 %rdOff, %rIdx, 1;\n\
     add.u64 %rdTmp, %rdSW, %rdOff;\n\
     st.shared.f32 [%rdTmp], %fW;\n\
-    add.u32 %rI, %rI, 256;\n\
+    add.u32 %rI, %rI, {threads};\n\
     bra V_LOAD_W;\n\
 V_LOAD_W_END:\n",
             total_w = total_w,
             cin9 = cin9,
             words = words,
+            oc_per_block = oc_per_block,
+            threads = threads,
         )
         .expect("写入 vec4 tiled weight load");
 
@@ -507,18 +531,19 @@ V_LOAD_W_END:\n",
         for j in 0..4 {
             writeln!(
                 epilogue,
-                "    mov.f32 %fT, %fAcc{j};\n\
-    mul.f32 %fT, %fT, %fScale;\n\
-    add.f32 %fT, %fT, %fBias;\n\
-    mul.f32 %fT, %fT, %fGa;\n\
-    add.f32 %fT, %fT, %fGb;\n\
-    max.f32 %fT, %fT, 0f00000000;\n\
-    st.global.f32 [%rdTmp], %fT;\n\
-    add.u64 %rdTmp, %rdTmp, 4;\n",
+                "    mov.f32 %fT{j}, %fAcc{j};\n\
+    mul.f32 %fT{j}, %fT{j}, %fScale;\n\
+    add.f32 %fT{j}, %fT{j}, %fBias;\n\
+    mul.f32 %fT{j}, %fT{j}, %fGa;\n\
+    add.f32 %fT{j}, %fT{j}, %fGb;\n\
+    max.f32 %fT{j}, %fT{j}, 0f00000000;\n",
                 j = j
             )
             .expect("写入 vec4 epilogue");
         }
+        epilogue.push_str(
+            "    st.global.v4.f32 [%rdTmp], {%fT0, %fT1, %fT2, %fT3};\n",
+        );
 
         let ptx = format!(
             ".version 8.0\n\
@@ -540,7 +565,7 @@ V_LOAD_W_END:\n",
         %rOut, %rR0, %rR1, %rR2, %rCBase;\n\
     .reg .s32 %sC, %sR, %sCC, %sGY, %sGX, %sIdx, %sTmp, %sBy, %sBx, %sW;\n\
     .reg .u64 %rd1, %rd2, %rd3, %rd4, %rd5, %rd6, %rd7, %rdSIn, %rdSW, %rdOff, %rdTmp;\n\
-    .reg .f32 %fV, %fW, %fT, %fScale, %fBias, %fGa, %fGb,\n\
+    .reg .f32 %fV, %fW, %fT0, %fT1, %fT2, %fT3, %fScale, %fBias, %fGa, %fGb,\n\
         %fI0, %fI1, %fI2, %fI3, %fAcc0, %fAcc1, %fAcc2, %fAcc3;\n\n\
     .shared .align 16 .b8 s_in[{shared_in_bytes}];\n\
     .shared .align 16 .b8 s_w[{shared_w_bytes}];\n\n\
@@ -581,7 +606,7 @@ V_LOAD_W_END:\n",
     mov.u32 %rOcLocal, %tid.x;\n\
     shr.u32 %rOcLocal, %rOcLocal, 6;\n\
     mov.u32 %rOc, %ctaid.z;\n\
-    shl.b32 %rOc, %rOc, 2;\n\
+    mul.lo.u32 %rOc, %rOc, {oc_per_block};\n\
     add.u32 %rOc, %rOc, %rOcLocal;\n\
     mov.f32 %fAcc0, 0f00000000;\n\
     mov.f32 %fAcc1, 0f00000000;\n\
@@ -620,6 +645,7 @@ DONE:\n\
             epilogue = epilogue,
             out_plane = self.h * self.w,
             w = self.w,
+            oc_per_block = oc_per_block,
         );
         Ok(ptx)
     }

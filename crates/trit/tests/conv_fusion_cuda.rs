@@ -1,6 +1,6 @@
 //! conv3x3(2x) + scale/bias + affine + ReLU 的 CUDA 正确性测试。
 //!
-//! naive 每线程一个输出像素版，以及 16×16 shared-memory tile 版。
+//! naive、16×16 tiled、4 oc/block vec4、8 oc/block 四种 CUDA 路径的 CPU 对照。
 
 use gpulib_core::{BindingKind, Device, Kernel, KernelSource};
 use gpulib_cuda::CudaDevice;
@@ -67,6 +67,11 @@ fn check(spec: Conv2xFusedSpec, mode: u8) {
                 .expect("lower vec4 tiled conv"),
             "conv_bias_relu_vec4",
         ),
+        3 => (
+            spec.lower_ptx_tiled_vec4_oc8("conv_bias_relu_vec4_oc8")
+                .expect("lower vec4 oc8 tiled conv"),
+            "conv_bias_relu_vec4_oc8",
+        ),
         _ => unreachable!(),
     };
 
@@ -85,10 +90,11 @@ fn check(spec: Conv2xFusedSpec, mode: u8) {
     dev.upload(bga, bytemuck::cast_slice(&ga)).expect("upload ga");
     dev.upload(bgb, bytemuck::cast_slice(&gb)).expect("upload gb");
 
+    let workgroup = if mode == 3 { [512, 1, 1] } else { [256, 1, 1] };
     let kernel = Kernel {
         source: KernelSource::Ptx(ptx),
         entry: entry.into(),
-        workgroup: [256, 1, 1],
+        workgroup,
         bindings: vec![BindingKind::Storage; 7],
     };
     let pipe = dev.compile(&kernel).expect("compile conv");
@@ -100,6 +106,7 @@ fn check(spec: Conv2xFusedSpec, mode: u8) {
         }
         1 => [(spec.w / 16) as u32, (spec.h / 16) as u32, spec.cout as u32],
         2 => [(spec.w / 16) as u32, (spec.h / 16) as u32, (spec.cout / 4) as u32],
+        3 => [(spec.w / 16) as u32, (spec.h / 16) as u32, (spec.cout / 8) as u32],
         _ => unreachable!(),
     };
     dev.dispatch(pipe, &[bi, bw, bs, bb, bga, bgb, bo], groups)
@@ -197,5 +204,18 @@ fn conv_bias_relu_vec4_cin8_cout8_matches_cpu() {
             w: 32,
         },
         2,
+    );
+}
+
+#[test]
+fn conv_bias_relu_vec4_oc8_matches_cpu() {
+    check(
+        Conv2xFusedSpec {
+            cout: 8,
+            cin: 4,
+            h: 32,
+            w: 32,
+        },
+        3,
     );
 }

@@ -621,33 +621,29 @@ q8 输出走 `lower_ptx_q8`（`cvt.rni.s32.f32` + clamp + `st.global.s8`），
 | `lower_ptx` | 一线程一个输出像素 | 每线程直接读全局，naive |
 | `lower_ptx_tiled` | 16×16 tile，一个 block 一个输出通道 | 输入 tile + 该通道权重进 shared |
 | `lower_ptx_tiled_vec4` | 16×16 tile，一个 block 4 个输出通道；每线程 4 个连续像素 | 输入 tile 共享给 4 oc；4 个输出复用同一条 4 元素输入条带，`ld.shared.v2` 一次加载、12 次 FMA 复用 |
+| `lower_ptx_tiled_vec4_oc8` | 同上，但 block 8 个输出通道、512 线程 | 输入 tile 共享给 8 oc；线程翻倍，shared/寄存器压力也更高 |
 
 `tests/conv_fusion_cuda.rs` 覆盖 naive、tiled cin=4、tiled cin=8、vec4 cin=4、
-vec4 cin=8/cout=8 五种 CPU 对照。
-`bench_conv_tiled` 在 `h=w=128, cout=8, cin=16`（GPU 空闲时）测得：
+vec4 cin=8/cout=8、vec4 oc8 六种 CPU 对照。
+`bench_conv_tiled` 支持可选边长参数（默认 1024，必须是 16 的倍数）。GPU 空闲时
+在 `cout=8, cin=16` 上三档尺寸（GPU 空闲，同一轮基准）：
 
-| naive | tiled | tiled/naive |
-|---:|---:|---:|
-| 0.069 ms | 0.040 ms | **1.73×** |
+| 边长 | naive | tiled | vec4 | oc8 | tiled/naive | vec4/tiled | oc8/vec4 |
+|---:|---:|---:|---:|---:|---:|---:|---:|
+| 128 | 0.071 ms | 0.040 ms | 0.021 ms | 0.020 ms | 1.76× | **1.93×** | 1.03× |
+| 512 | 0.738 ms | 0.325 ms | 0.118 ms | 0.127 ms | 2.27× | **2.75×** | 0.93× |
+| 1024 | 2.908 ms | 1.252 ms | 0.424 ms | 0.506 ms | 2.32× | **2.96×** | 0.84× |
 
-在 `h=w=1024, cout=8, cin=16` 上（本轮 GPU 被外部进程占满，绝对值随负载波动，
-但 Windows 同一轮内的比例稳定；WSL2 波动大，仅作参考）：
+4 oc/block 的 vec4 是主路径：1024×1024 上比 tiled 快 **2.96×**、比 naive 快
+**6.86×**。8 oc/block（512 线程）只在 128×128 这种小尺寸上快 3%，512 以上反而
+慢 7%–16%——线程翻倍带来的占用率下降盖过了输入复用收益，因此不作为默认路径，
+保留为可对比的备选内核。
 
-| 环境 | naive | tiled | vec4 | tiled/naive | vec4/naive | vec4/tiled |
-|---|---:|---:|---:|---:|---:|---:|
-| Windows #1 | 44.226 ms | 16.250 ms | 5.662 ms | 2.72× | 7.81× | **2.87×** |
-| Windows #2 | 77.458 ms | 28.498 ms | 9.371 ms | 2.72× | 8.27× | **3.04×** |
-| Windows #3 | 72.789 ms | 28.806 ms | 9.807 ms | 2.53× | 7.42× | **2.94×** |
-| WSL2 | 46.980–64.186 ms | 17.584–29.291 ms | 6.953–10.661 ms | 2.19–2.67× | 4.41–9.23× | **1.65–4.21×** |
-
-**Windows 上 vec4/tiled = 2.87–3.04×，vec4/naive = 7.42–8.27×**；WSL2 因外部
-负载时间片波动，单次比例不可当稳定性能。绝对值不可当作空闲 GPU 性能，比例
-可以看趋势。
-
-vec4 版的输入复用不是理论账：4 个连续输出在同一个 `c/ky` 下只需要 4 个输入
+vec4 的输入复用不是理论账：4 个连续输出在同一个 `c/ky` 下只需要 4 个输入
 元素（之前是 12 次 scalar `ld.shared`），代码用两次 `ld.shared.v2.f32` 装进
-`%fI0..3`，12 次 FMA 全部复用这四个寄存器。shared 输入 load 从每输出 144 次
-降到 48 次，权重仍是 36 次；这就是 2.87–3.04× 的来源。
+`%fI0..3`，12 次 FMA 全部复用这四个寄存器；输出再用一条 `st.global.v4.f32`
+写回 4 个连续像素。shared 输入 load 从每输出 144 次降到 48 次，权重仍是
+36 次。
 
 ## 剩余优化
 

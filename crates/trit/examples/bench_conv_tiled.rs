@@ -19,11 +19,11 @@ fn bench<F: FnMut()>(mut f: F, iters: usize) -> f64 {
     best
 }
 
-fn compile(dev: &CudaDevice, ptx: String, entry: &str) -> PipelineId {
+fn compile(dev: &CudaDevice, ptx: String, entry: &str, workgroup: [u32; 3]) -> PipelineId {
     dev.compile(&Kernel {
         source: KernelSource::Ptx(ptx),
         entry: entry.to_string(),
-        workgroup: [256, 1, 1],
+        workgroup,
         bindings: vec![BindingKind::Storage; 7],
     })
     .expect("compile conv")
@@ -38,12 +38,17 @@ fn main() {
         }
     };
 
-    // 1024×1024 让计算量盖过固定调度开销；小尺寸会被提交/同步成本淹没。
+    // 可选命令行参数：输出边长（默认 1024，必须是 16 的倍数）。
+    let size = std::env::args()
+        .nth(1)
+        .and_then(|s| s.parse::<usize>().ok())
+        .unwrap_or(1024);
+    assert!(size >= 16 && size % 16 == 0, "size 必须是 16 的倍数");
     let spec = Conv2xFusedSpec {
         cout: 8,
         cin: 16,
-        h: 1024,
-        w: 1024,
+        h: size,
+        w: size,
     };
     let ih = spec.h / 2;
     let iw = spec.w / 2;
@@ -85,16 +90,30 @@ fn main() {
     dev.upload(bga, bytemuck::cast_slice(&ga)).expect("upload ga");
     dev.upload(bgb, bytemuck::cast_slice(&gb)).expect("upload gb");
 
-    let naive = compile(&dev, spec.lower_ptx("conv_naive").expect("naive"), "conv_naive");
+    let naive = compile(
+        &dev,
+        spec.lower_ptx("conv_naive").expect("naive"),
+        "conv_naive",
+        [256, 1, 1],
+    );
     let tiled = compile(
         &dev,
         spec.lower_ptx_tiled("conv_tiled").expect("tiled"),
         "conv_tiled",
+        [256, 1, 1],
     );
     let vec4 = compile(
         &dev,
         spec.lower_ptx_tiled_vec4("conv_vec4").expect("vec4"),
         "conv_vec4",
+        [256, 1, 1],
+    );
+    let vec4_oc8 = compile(
+        &dev,
+        spec.lower_ptx_tiled_vec4_oc8("conv_vec4_oc8")
+            .expect("vec4 oc8"),
+        "conv_vec4_oc8",
+        [512, 1, 1],
     );
 
     let total = (spec.cout * out_plane) as u32;
@@ -104,6 +123,11 @@ fn main() {
         (spec.w / 16) as u32,
         (spec.h / 16) as u32,
         (spec.cout / 4) as u32,
+    ];
+    let vec4_oc8_groups = [
+        (spec.w / 16) as u32,
+        (spec.h / 16) as u32,
+        (spec.cout / 8) as u32,
     ];
     let buffers = [bi, bw, bs, bb, bga, bgb, bo];
 
@@ -128,9 +152,17 @@ fn main() {
         },
         3,
     );
+    let vec4_oc8_time = bench(
+        || {
+            dev.dispatch(vec4_oc8, &buffers, vec4_oc8_groups)
+                .expect("vec4 oc8 dispatch");
+            dev.sync().expect("vec4 oc8 sync");
+        },
+        3,
+    );
 
     println!(
-        "conv {}x{} cout={} cin={}: naive {:.3} ms, tiled {:.3} ms, vec4 {:.3} ms | tiled/naive {:.2}×, vec4/naive {:.2}×, vec4/tiled {:.2}×",
+        "conv {}x{} cout={} cin={}: naive {:.3} ms, tiled {:.3} ms, vec4 {:.3} ms, vec4_oc8 {:.3} ms | tiled/naive {:.2}×, vec4/naive {:.2}×, vec4/tiled {:.2}×, oc8/tiled {:.2}×, oc8/vec4 {:.2}×",
         spec.h,
         spec.w,
         spec.cout,
@@ -138,9 +170,12 @@ fn main() {
         naive_time * 1e3,
         tiled_time * 1e3,
         vec4_time * 1e3,
+        vec4_oc8_time * 1e3,
         naive_time / tiled_time,
         naive_time / vec4_time,
         tiled_time / vec4_time,
+        tiled_time / vec4_oc8_time,
+        vec4_time / vec4_oc8_time,
     );
 
     for b in [bi, bw, bs, bb, bga, bgb, bo] {
