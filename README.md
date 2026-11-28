@@ -179,7 +179,7 @@ let ptx = expr.lower_ptx("fused_add3", 3)?;
 把同一条输入条带复用给第二个 oc；512×512 以上比 vec4 再快 **1.20–1.26×**。
 `lower_ptx_tiled_vec4_oc8_pair_batch` 支持 batch-major 输入输出，grid z 为
 `batch * cout/8`；batch=2 时每图比单图快 1.14×（512）/1.05×（1024），
-主要收益是摊薄提交/启动开销。
+batch=4/8 只是继续摊薄 launch，没有额外收益，batch=2 是甜点。
 `examples/bench_conv_chain.rs` 把两层 pair kernel 串起来，L1 输出直接作为 L2 输入：
 resident 0.036 ms、每层 sync 0.047 ms、CPU roundtrip 0.281 ms，
 **不回读中间激活比 roundtrip 快 7.8×**；`tests/conv_chain_cuda.rs` 做两层 CPU 对照。
