@@ -67,12 +67,10 @@ fn pack_cols(trits: &[i8], cols: usize, k: usize) -> (Vec<u32>, Vec<u32>) {
     (pos, neg)
 }
 
-#[test]
-fn gemm_epilogue_matches_cpu_reference() {
-    let m = 33;
-    let n = 27;
-    let k = 128;
-    let spec = TritGemmSpec { m, n, k };
+fn check_gemm_epilogue(spec: TritGemmSpec, ptx: String, entry: &str) {
+    let m = spec.m;
+    let n = spec.n;
+    let k = spec.k;
     let words = spec.words();
 
     let w = random_trits(m * k, 0x1234_5678);
@@ -122,10 +120,8 @@ fn gemm_epilogue_matches_cpu_reference() {
 
     let pipe = dev
         .compile(&Kernel {
-            source: KernelSource::Ptx(
-                spec.lower_ptx_epilogue("trit_gemm_epilogue").expect("PTX"),
-            ),
-            entry: "trit_gemm_epilogue".into(),
+            source: KernelSource::Ptx(ptx),
+            entry: entry.into(),
             workgroup: [16, 16, 1],
             bindings: vec![BindingKind::Storage; 8],
         })
@@ -146,9 +142,30 @@ fn gemm_epilogue_matches_cpu_reference() {
             expect[i]
         );
     }
-    println!("trit gemm epilogue OK: {m}×{n}×{k}");
+    println!("trit gemm epilogue OK: {entry} {m}×{n}×{k}");
 
     for b in [bwp, bwn, bxp, bxn, bp, bs, bb, by] {
         dev.destroy_buffer(b).expect("destroy");
     }
+}
+
+#[test]
+fn gemm_epilogue_matches_cpu_reference() {
+    let spec = TritGemmSpec { m: 33, n: 27, k: 128 };
+    check_gemm_epilogue(
+        spec,
+        spec.lower_ptx_epilogue("trit_gemm_epilogue").expect("PTX"),
+        "trit_gemm_epilogue",
+    );
+}
+
+#[test]
+fn gemm_shared_epilogue_matches_cpu_reference() {
+    let spec = TritGemmSpec { m: 33, n: 27, k: 2048 };
+    check_gemm_epilogue(
+        spec,
+        spec.lower_ptx_shared_epilogue("trit_gemm_shared_epilogue")
+            .expect("PTX"),
+        "trit_gemm_shared_epilogue",
+    );
 }

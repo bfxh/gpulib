@@ -680,9 +680,10 @@ shared 路径正确、K 分块累加不丢 chunk、shared 大小固定 8448 B。
 `y = max(acc * scale[row] + bias[row], 0)`：`scale` / `bias` 各是长度 m 的
 f32 数组，输出从 i32 变为 f32；binding 顺序为
 `wpos, wneg, xpos, xneg, params, scale, bias, y`，共 8 个 storage。
-`tests/gemm_epilogue_cuda.rs` 用 33×27×128 做 CPU 对照，已通过。
-epilogue 只增加一次 per-row scale/bias load 和末尾三条浮点指令，当前没有
-单独基准；shared + epilogue 还没合并。
+`tests/gemm_epilogue_cuda.rs` 用 33×27×128 做 global epilogue 的 CPU 对照，
+并额外用 33×27×2048 验证 `lower_ptx_shared_epilogue` 的两个 K chunk，
+两项都通过。epilogue 只增加一次 per-row scale/bias load 和末尾三条浮点
+指令，当前没有单独基准；shared + epilogue 已合并。
 
 ### conv + bias + ReLU PTX
 

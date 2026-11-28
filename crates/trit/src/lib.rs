@@ -10,8 +10,9 @@
 //! 16×16 tile + shared memory 复用输入，vec4 版一个 block 处理 4 个 oc、每线程
 //! 4 个连续像素。`gemv` 模块把三值矩阵乘向量 lowering 成 warp-per-row 的 PTX，
 //! `gemm` 用 16×16 block、线程一输出，并提供按 32-word 分块的 shared tile 版
-//! 和 f32 `scale/bias/ReLU` epilogue；点积都走四次 `popc`。性能版仍需进一步
-//! 向量化 / 多输出 / 更深融合，不是完整 Trit 编译器。
+//! 和 f32 `scale/bias/ReLU` epilogue（global 与 shared 两条路径）；点积都走
+//! 四次 `popc`。性能版仍需进一步向量化 / 多输出 / 更深融合，不是完整 Trit
+//! 编译器。
 
 pub mod conv;
 pub mod fusion;
