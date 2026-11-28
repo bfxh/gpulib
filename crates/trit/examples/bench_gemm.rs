@@ -59,23 +59,33 @@ fn main() {
 
     // 只用于拿一个合法 PTX；实际 shape 由 params buffer 决定。
     let spec = TritGemmSpec { m: 1, n: 1, k: 4096 };
-    let pipe = dev
+    let global = dev
         .compile(&Kernel {
             source: KernelSource::Ptx(spec.lower_ptx("trit_gemm").expect("PTX")),
             entry: "trit_gemm".into(),
             workgroup: [16, 16, 1],
             bindings: vec![BindingKind::Storage; 6],
         })
-        .expect("compile gemm");
+        .expect("compile global gemm");
+    let shared = dev
+        .compile(&Kernel {
+            source: KernelSource::Ptx(spec.lower_ptx_shared("trit_gemm_shared").expect("PTX")),
+            entry: "trit_gemm_shared".into(),
+            workgroup: [16, 16, 1],
+            bindings: vec![BindingKind::Storage; 6],
+        })
+        .expect("compile shared gemm");
 
-    println!("trit GEMM  M×N×K          ms/launch   GMAC/s");
+    println!("trit GEMM  M×N×K          global ms   shared ms   shared/global");
     for (m, n) in [(256usize, 256usize), (512, 512), (1024, 1024)] {
         let k = 4096usize;
-        let t = bench(&dev, pipe, m, n, k);
-        let gmacs = (m as f64 * n as f64 * k as f64) / t / 1e9;
+        let tg = bench(&dev, global, m, n, k);
+        let ts = bench(&dev, shared, m, n, k);
         println!(
-            "           {m:4}×{n:<4}×{k:<4}  {:>8.3} ms   {:>7.1}",
-            t * 1e3, gmacs
+            "           {m:4}×{n:<4}×{k:<4}  {:>8.3}    {:>8.3}    {:>6.2}×",
+            tg * 1e3,
+            ts * 1e3,
+            tg / ts
         );
     }
 }

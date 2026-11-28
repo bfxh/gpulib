@@ -66,12 +66,10 @@ fn pack_cols(trits: &[i8], cols: usize, k: usize) -> (Vec<u32>, Vec<u32>) {
     (pos, neg)
 }
 
-#[test]
-fn gemm_matches_cpu_reference() {
-    let m = 33;
-    let n = 27;
-    let k = 128;
-    let spec = TritGemmSpec { m, n, k };
+fn check_gemm(spec: TritGemmSpec, ptx: String, entry: &str) {
+    let m = spec.m;
+    let n = spec.n;
+    let k = spec.k;
     let words = spec.words();
 
     let w = random_trits(m * k, 0x1234_5678);
@@ -112,11 +110,10 @@ fn gemm_matches_cpu_reference() {
     dev.upload(bp, bytemuck::cast_slice(&spec.params()))
         .expect("upload params");
 
-    let ptx = spec.lower_ptx("trit_gemm").expect("PTX");
     let pipe = dev
         .compile(&Kernel {
             source: KernelSource::Ptx(ptx),
-            entry: "trit_gemm".into(),
+            entry: entry.into(),
             workgroup: [16, 16, 1],
             bindings: vec![BindingKind::Storage; 6],
         })
@@ -137,9 +134,29 @@ fn gemm_matches_cpu_reference() {
             assert_eq!(got[r * n + c], expect[r * n + c], "row {r} col {c}");
         }
     }
-    println!("trit gemm OK: {m}×{n}×{k}");
+    println!("trit gemm OK: {entry} {m}×{n}×{k}");
 
     for b in [bwp, bwn, bxp, bxn, bp, by] {
         dev.destroy_buffer(b).expect("destroy");
     }
+}
+
+#[test]
+fn gemm_global_matches_cpu_reference() {
+    let spec = TritGemmSpec { m: 33, n: 27, k: 128 };
+    check_gemm(
+        spec,
+        spec.lower_ptx("trit_gemm").expect("PTX"),
+        "trit_gemm",
+    );
+}
+
+#[test]
+fn gemm_shared_matches_cpu_reference() {
+    let spec = TritGemmSpec { m: 33, n: 27, k: 2048 };
+    check_gemm(
+        spec,
+        spec.lower_ptx_shared("trit_gemm_shared").expect("PTX"),
+        "trit_gemm_shared",
+    );
 }

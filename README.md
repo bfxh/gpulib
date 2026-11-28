@@ -170,8 +170,12 @@ let ptx = expr.lower_ptx("fused_add3", 3)?;
 双位平面打包；16×16 输出 tile、线程一输出，一个线程循环 words 做四次 `popc`。
 `m/n/words` 走 params buffer；`cargo test -p gpulib-trit --test gemm_cuda`
 用 33×27×128（非 16 倍数边界）做 CPU 精确对照。
-`bench_gemm` 在 256/512/1024 方阵、K=4096 上约 0.113/0.416/1.60 ms，
-逻辑 2.4–2.7 TMAC/s 量级；没有 shared tile 和 epilogue，不是高性能 GEMM。
+`lower_ptx_shared` 再按 32-word 分块，W 的 16 行和 X 的 16 列先协作搬进
+shared（行跨度 33 word，避免 X 列线程 bank 冲突），要求 `k%1024==0`；
+`gemm_cuda` 同时覆盖 global 和 shared 两条路径。
+`bench_gemm` 的 global 版在 256/512/1024 方阵、K=4096 上约
+0.113/0.416/1.60 ms，逻辑 2.4–2.7 TMAC/s 量级；shared 版正确性已过，
+性能基准受当前外部 GPU 占用影响，暂不写绝对值。
 
 `crates/trit/src/conv.rs` 是 conv epilogue 原型：2x 上采样 3×3、packed i8 权重、
 `max((acc*scale+bias)*ga+gb, 0)` 全部在一个 PTX kernel 里。

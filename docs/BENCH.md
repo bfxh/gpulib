@@ -658,6 +658,22 @@ GPU 空闲、3 组取最好值（256/512 各 50 次，1024 各 20 次）：
 shared memory。规模翻倍时时间近似线性，1024 方阵约 1.6–1.8 ms；它不是
 cuBLAS 级性能结论，后续再叠 shared tile、每线程多输出和 epilogue。
 
+#### shared-memory tile
+
+`TritGemmSpec::lower_ptx_shared` 保留 16×16 输出 block，把 K 按 32 word
+（1024 trit）分块：每块 W 的 16 行 + X 的 16 列由 256 个线程协作搬进
+shared，`bar.sync` 后每个线程只读 shared；shared 四平面共 8448 B，
+行跨度 33 word 以避免 X 列线程落到同一 bank。要求 `k % 1024 == 0`。
+
+`tests/gemm_cuda.rs` 的 `gemm_shared_matches_cpu_reference` 用 33×27×2048
+（两个 chunk）做 CPU 精确对照，已通过；global 版仍用 33×27×128 覆盖
+非 16 倍数边界。
+
+性能基准遇到机器被外部进程占满（GPU 100%、7.6 GB 显存），同一轮
+global/shared 的比值在 2.6–7.9× 之间跳动，不能当可信性能数据；
+shared 版的绝对/相对时间等 GPU 空闲后补测。当前只确认：
+shared 路径正确、K 分块累加不丢 chunk、shared 大小固定 8448 B。
+
 ### conv + bias + ReLU PTX
 
 `crates/trit/src/conv.rs` 生成 2x 上采样 3×3 conv 的 PTX，权重按
