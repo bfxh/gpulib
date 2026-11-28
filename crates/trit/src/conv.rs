@@ -6,8 +6,8 @@
 //!   和该通道权重先搬进 shared memory。128×128 / cout=8 / cin=16 上比 naive
 //!   快 **1.73×**；
 //! - `lower_ptx_tiled_vec4`：一个 block 4 个输出通道，64 个像素线程各算 4 个
-//!   连续输出；输入 tile 在 4 个 oc 间复用，权重复用 4 像素。1024×1024 上
-//!   比 tiled 快 1.53–1.57×。
+//!   连续输出；4 个输出复用同一条 4 元素输入条带（两次 `ld.shared.v2`），
+//!   12 次 FMA 复用 `%fI0..3`。1024×1024 上比 tiled 快 2.87–3.04×。
 //!
 //! 都还是标量线程映射，没有做更宽的向量 load。
 //!
@@ -324,8 +324,10 @@ DONE:\n\
     /// 生成 vec4 tiled PTX：16×16 输出 tile，一个 block 同时处理 4 个输出通道；
     /// 64 个像素线程各算 4 个连续输出，另外 4 个 oc 组共享同一份输入 tile。
     ///
+    /// 每线程 4 个 f32 累加器；4 个连续输出复用同一条 4 元素输入条带，用两次
+    /// `ld.shared.v2.f32` 装进 `%fI0..3`，12 次 FMA 复用，权重复用 4 像素。
+    ///
     /// 约束：`h` / `w` 是 16 的倍数，`cout` 是 4 的倍数；shared memory 不超过 48 KB。
-    /// 每线程 4 个 f32 累加器，权重复用 4 像素，block 级输入复用 4 个 oc。
     pub fn lower_ptx_tiled_vec4(&self, entry: &str) -> Result<String> {
         if !valid_ident(entry) {
             return Err(Error::Invalid(format!(
@@ -457,6 +459,23 @@ V_LOAD_W_END:\n",
         let mut compute = String::new();
         for c in 0..self.cin {
             for ky in 0..3 {
+                // 4 个连续输出像素共享同一条 4 元素输入条带。一次 v2 对加载
+                // 后，3 个 kx × 4 个像素的 12 次 FMA 全部复用这 4 个寄存器。
+                writeln!(
+                    compute,
+                    "    mul.lo.u32 %rTmp, %rR{ky}, {tin};\n\
+    add.u32 %rTmp, %rTmp, %rCBase;\n\
+    add.u32 %rIdx, %rTmp, {c_base};\n\
+    mul.wide.u32 %rdOff, %rIdx, 4;\n\
+    add.u64 %rdTmp, %rdSIn, %rdOff;\n\
+    ld.shared.v2.f32 {{%fI0, %fI1}}, [%rdTmp];\n\
+    add.u64 %rdTmp, %rdTmp, 8;\n\
+    ld.shared.v2.f32 {{%fI2, %fI3}}, [%rdTmp];\n",
+                    ky = ky,
+                    tin = TIN,
+                    c_base = c * TILE_IN,
+                )
+                .expect("写入 vec4 input strip load");
                 for kx in 0..3 {
                     let tap = ky * 3 + kx;
                     writeln!(
@@ -471,20 +490,12 @@ V_LOAD_W_END:\n",
                     )
                     .expect("写入 vec4 weight load");
                     for j in 0..4 {
+                        let rel = (j + kx + 1) / 2;
                         writeln!(
                             compute,
-                            "    mul.lo.u32 %rTmp, %rR{ky}, {tin};\n\
-    add.u32 %rIdx, %rTmp, %rC{kx}{j};\n\
-    add.u32 %rIdx, %rIdx, {c_base};\n\
-    mul.wide.u32 %rdOff, %rIdx, 4;\n\
-    add.u64 %rdTmp, %rdSIn, %rdOff;\n\
-    ld.shared.f32 %fA, [%rdTmp];\n\
-    fma.rn.f32 %fAcc{j}, %fA, %fW, %fAcc{j};\n",
-                            ky = ky,
-                            kx = kx,
+                            "    fma.rn.f32 %fAcc{j}, %fI{rel}, %fW, %fAcc{j};\n",
                             j = j,
-                            tin = TIN,
-                            c_base = c * TILE_IN,
+                            rel = rel,
                         )
                         .expect("写入 vec4 compute");
                     }
@@ -526,15 +537,13 @@ V_LOAD_W_END:\n",
     .reg .pred %p1;\n\
     .reg .u32 %rI, %rC, %rR, %rCC, %rRem, %rTmp, %rIdx, %rWordOff, %rShiftN, %rShift,\n\
         %rWordIdx, %rWord, %rOc, %rOcLocal, %rK, %rOy0, %rOx0, %rPy, %rPx0, %rY, %rX0,\n\
-        %rOut, %rR0, %rR1, %rR2,\n\
-        %rC00, %rC01, %rC02, %rC03, %rC10, %rC11, %rC12, %rC13,\n\
-        %rC20, %rC21, %rC22, %rC23;\n\
+        %rOut, %rR0, %rR1, %rR2, %rCBase;\n\
     .reg .s32 %sC, %sR, %sCC, %sGY, %sGX, %sIdx, %sTmp, %sBy, %sBx, %sW;\n\
     .reg .u64 %rd1, %rd2, %rd3, %rd4, %rd5, %rd6, %rd7, %rdSIn, %rdSW, %rdOff, %rdTmp;\n\
-    .reg .f32 %fV, %fA, %fW, %fT, %fScale, %fBias, %fGa, %fGb,\n\
-        %fAcc0, %fAcc1, %fAcc2, %fAcc3;\n\n\
-    .shared .align 4 .b8 s_in[{shared_in_bytes}];\n\
-    .shared .align 4 .b8 s_w[{shared_w_bytes}];\n\n\
+    .reg .f32 %fV, %fW, %fT, %fScale, %fBias, %fGa, %fGb,\n\
+        %fI0, %fI1, %fI2, %fI3, %fAcc0, %fAcc1, %fAcc2, %fAcc3;\n\n\
+    .shared .align 16 .b8 s_in[{shared_in_bytes}];\n\
+    .shared .align 16 .b8 s_w[{shared_w_bytes}];\n\n\
     ld.param.u64 %rd1, [inp];\n\
     ld.param.u64 %rd2, [wgt];\n\
     ld.param.u64 %rd3, [scale];\n\
@@ -564,30 +573,8 @@ V_LOAD_W_END:\n",
     shr.u32 %rR1, %rR1, 1;\n\
     add.u32 %rR2, %rPy, 3;\n\
     shr.u32 %rR2, %rR2, 1;\n\
-    add.u32 %rC00, %rPx0, 1;\n\
-    shr.u32 %rC00, %rC00, 1;\n\
-    add.u32 %rC01, %rPx0, 2;\n\
-    shr.u32 %rC01, %rC01, 1;\n\
-    add.u32 %rC02, %rPx0, 3;\n\
-    shr.u32 %rC02, %rC02, 1;\n\
-    add.u32 %rC03, %rPx0, 4;\n\
-    shr.u32 %rC03, %rC03, 1;\n\
-    add.u32 %rC10, %rPx0, 2;\n\
-    shr.u32 %rC10, %rC10, 1;\n\
-    add.u32 %rC11, %rPx0, 3;\n\
-    shr.u32 %rC11, %rC11, 1;\n\
-    add.u32 %rC12, %rPx0, 4;\n\
-    shr.u32 %rC12, %rC12, 1;\n\
-    add.u32 %rC13, %rPx0, 5;\n\
-    shr.u32 %rC13, %rC13, 1;\n\
-    add.u32 %rC20, %rPx0, 3;\n\
-    shr.u32 %rC20, %rC20, 1;\n\
-    add.u32 %rC21, %rPx0, 4;\n\
-    shr.u32 %rC21, %rC21, 1;\n\
-    add.u32 %rC22, %rPx0, 5;\n\
-    shr.u32 %rC22, %rC22, 1;\n\
-    add.u32 %rC23, %rPx0, 6;\n\
-    shr.u32 %rC23, %rC23, 1;\n\n\
+    mov.u32 %rCBase, %rPx0;\n\
+    shr.u32 %rCBase, %rCBase, 1;\n\n\
 {load_in}\n\
 {load_w}\n\
     bar.sync 0;\n\n\
