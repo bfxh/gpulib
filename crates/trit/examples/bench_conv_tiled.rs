@@ -1,4 +1,5 @@
-//! 同一份 2x conv + bias + ReLU 计算，naive 全局读 vs 16×16 shared-memory tile。
+//! 同一份 2x conv + bias + ReLU 计算，naive 全局读 vs 16×16 shared-memory tile
+//! vs 4 oc/block + 4 px/thread。
 //!
 //! 只测 dispatch + sync，不包含上传/编译。正确性由 `tests/conv_fusion_cuda.rs` 覆盖。
 
@@ -37,11 +38,12 @@ fn main() {
         }
     };
 
+    // 1024×1024 让计算量盖过固定调度开销；小尺寸会被提交/同步成本淹没。
     let spec = Conv2xFusedSpec {
         cout: 8,
         cin: 16,
-        h: 128,
-        w: 128,
+        h: 1024,
+        w: 1024,
     };
     let ih = spec.h / 2;
     let iw = spec.w / 2;

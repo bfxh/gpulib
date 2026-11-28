@@ -165,7 +165,8 @@ let ptx = expr.lower_ptx("fused_add3", 3)?;
 `lower_ptx_tiled_vec4` 再进一步：一个 block 同时处理 4 个输出通道，64 个像素线程
 各算 4 个连续输出，共 256 线程；要求 `cout` 是 4 的倍数。
 `cargo test -p gpulib-trit --test conv_fusion_cuda` 做 CPU 对照；
-`cargo run --release -p gpulib-trit --example bench_conv_tiled` 对照 naive/tiled/vec4。
+`cargo run --release -p gpulib-trit --example bench_conv_tiled` 对照 naive/tiled/vec4；
+1024×1024 cout=8 cin=16 上 vec4 比 tiled 快 **1.53–1.57×**（Windows + WSL2 三次）。
 
 ## 多后端：每厂商一条独立路径
 

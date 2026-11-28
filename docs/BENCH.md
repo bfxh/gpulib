@@ -614,7 +614,7 @@ q8 输出走 `lower_ptx_q8`（`cvt.rni.s32.f32` + clamp + `st.global.s8`），
 `conv_tiled.wgsl` 的 packed i8 布局读取，epilogue `max((acc*scale+bias)*ga+gb, 0)`
 在同一个 kernel 里。
 
-两个版本：
+三个版本：
 
 | 版本 | 映射 | 输入/权重复用 |
 |---|---|---|
@@ -624,19 +624,32 @@ q8 输出走 `lower_ptx_q8`（`cvt.rni.s32.f32` + clamp + `st.global.s8`），
 
 `tests/conv_fusion_cuda.rs` 覆盖 naive、tiled cin=4、tiled cin=8、vec4 cin=4、
 vec4 cin=8/cout=8 五种 CPU 对照。
-`bench_conv_tiled` 在 `h=w=128, cout=8, cin=16` 上曾测得：
+`bench_conv_tiled` 在 `h=w=128, cout=8, cin=16`（GPU 空闲时）测得：
 
 | naive | tiled | tiled/naive |
 |---:|---:|---:|
 | 0.069 ms | 0.040 ms | **1.73×** |
 
-vec4 版按 shared-load 口径，每输出从 288 次（144 输入 + 144 权重）降到 180 次
-（144 输入 + 36 权重），并减少 4× 线程数；但本轮实测时 GPU 被外部进程占满
-（约 7.6 GB 显存 / 100% 利用率），所有内核都出现 ~3.8 ms 固定提交开销，
-vec4 的倍数不可信，等 GPU 空闲后用同一 `bench_conv_tiled` 补测。
+在 `h=w=1024, cout=8, cin=16` 上（本轮 GPU 被外部进程占满，绝对值随负载波动，
+但同一轮内的比例稳定；Windows 两次 + WSL2 一次）：
 
-tiled 版仍然是一线程一个输出像素、没有向量化；它只证明 shared-memory 复用
-能把这个 naive 卷积链拉回来一截，不是最终性能内核。
+| 环境 | naive | tiled | vec4 | tiled/naive | vec4/naive | vec4/tiled |
+|---|---:|---:|---:|---:|---:|---:|
+| Windows #1 | 35.757 ms | 13.754 ms | 8.859 ms | 2.60× | 4.04× | **1.55×** |
+| Windows #2 | 90.138 ms | 34.390 ms | 21.948 ms | 2.62× | 4.11× | **1.57×** |
+| WSL2 | 58.927 ms | 21.671 ms | 14.142 ms | 2.72× | 4.17× | **1.53×** |
+
+**vec4/tiled = 1.53–1.57×**，`vec4/naive = 4.04–4.17×`。512×512 及以下时
+vec4/tiled 只有 ~1.0×，因为小计算量被外部负载下的固定调度开销淹没；1024×1024
+计算量足够后才显出权重和线程映射的复用收益。绝对值不可当作空闲 GPU 性能，
+比例可以看趋势。
+
+vec4 版按 shared-load 口径，每输出从 288 次（144 输入 + 144 权重）降到 180 次
+（144 输入 + 36 权重），并减少 4× 线程数；在 1024×1024 上这个账变成了实测
+1.55–1.57×，不再只是理论推算。
+
+tiled 版仍然是一线程一个输出像素；vec4 已是 4 像素/线程 + 4 oc/block，
+还不是最终性能内核（没有更宽的向量 load、没有 batch）。
 
 ## 剩余优化
 
