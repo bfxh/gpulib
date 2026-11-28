@@ -1,6 +1,6 @@
 //! 2x 上采样 3×3 conv + scale/bias + affine + ReLU 的 PTX lowering。
 //!
-//! 四个版本：
+//! 五个版本：
 //! - `lower_ptx`：一线程一输出像素，直接读全局内存，正确性基线；
 //! - `lower_ptx_tiled`：16×16 输出 tile，一个 block 一个输出通道，输入 tile
 //!   和该通道权重先搬进 shared memory。128×128 / cout=8 / cin=16 上比 naive
@@ -8,9 +8,11 @@
 //! - `lower_ptx_tiled_vec4`：一个 block 4 个输出通道，64 个像素线程各算 4 个
 //!   连续输出；4 个输出复用同一条 4 元素输入条带（两次 `ld.shared.v2`），
 //!   12 次 FMA 复用 `%fI0..3`，输出用 `st.global.v4` 写回。1024×1024 上比
-//!   tiled 快 **2.96×**；
+//!   tiled 快 **2.93×**；
 //! - `lower_ptx_tiled_vec4_oc8`：8 个输出通道、512 线程的备选版；小尺寸略快，
-//!   512 以上因占用率下降慢 7%–16%，默认不用。
+//!   512 以上因占用率下降慢 8%–20%，默认不用；
+//! - `lower_ptx_tiled_vec4_oc8_pair`：8 个输出通道、256 线程、每线程 2 个 oc；
+//!   输入条带复用给两个 oc，1024×1024 上比 vec4 再快 **1.22×**。
 //!
 //! 还没有做 batch 维度、更宽的向量 load 或 Tensor Core。
 //!
@@ -332,7 +334,7 @@ DONE:\n\
     ///
     /// 约束：`h` / `w` 是 16 的倍数，`cout` 是 4 的倍数；shared memory 不超过 48 KB。
     pub fn lower_ptx_tiled_vec4(&self, entry: &str) -> Result<String> {
-        self.lower_ptx_tiled_vec4_impl(entry, 4, 256)
+        self.lower_ptx_tiled_vec4_impl(entry, 4, 256, 1)
     }
 
     /// 生成 8 oc/block 版本：16×16 tile，一个 block 8 个输出通道、512 线程；
@@ -341,7 +343,14 @@ DONE:\n\
     ///
     /// 约束：`h` / `w` 是 16 的倍数，`cout` 是 8 的倍数；shared memory 不超过 48 KB。
     pub fn lower_ptx_tiled_vec4_oc8(&self, entry: &str) -> Result<String> {
-        self.lower_ptx_tiled_vec4_impl(entry, 8, 512)
+        self.lower_ptx_tiled_vec4_impl(entry, 8, 512, 1)
+    }
+
+    /// 生成 8 oc/block、每线程 2 个 oc 的版本：16×16 tile、256 线程，
+    /// 每个线程算 4 个连续像素 × 2 个输出通道（8 个累加器）。
+    /// 调用方用 `workgroup=[256,1,1]` 编译，grid 的 z 维为 `cout/8`。
+    pub fn lower_ptx_tiled_vec4_oc8_pair(&self, entry: &str) -> Result<String> {
+        self.lower_ptx_tiled_vec4_impl(entry, 8, 256, 2)
     }
 
     fn lower_ptx_tiled_vec4_impl(
@@ -349,6 +358,7 @@ DONE:\n\
         entry: &str,
         oc_per_block: usize,
         threads: usize,
+        oc_per_thread: usize,
     ) -> Result<String> {
         if !valid_ident(entry) {
             return Err(Error::Invalid(format!(
@@ -464,11 +474,11 @@ V_LOAD_W:\n\
     add.u64 %rdTmp, %rd2, %rdOff;\n\
     ld.global.u32 %rWord, [%rdTmp];\n\
     bfe.s32 %sW, %rWord, %rShift, 8;\n\
-    cvt.rn.f32.s32 %fW, %sW;\n\
+    cvt.rn.f32.s32 %fW0, %sW;\n\
     mul.lo.u32 %rIdx, %rI, 4;\n\
     mul.wide.u32 %rdOff, %rIdx, 1;\n\
     add.u64 %rdTmp, %rdSW, %rdOff;\n\
-    st.shared.f32 [%rdTmp], %fW;\n\
+    st.shared.f32 [%rdTmp], %fW0;\n\
     add.u32 %rI, %rI, {threads};\n\
     bra V_LOAD_W;\n\
 V_LOAD_W_END:\n",
@@ -484,7 +494,8 @@ V_LOAD_W_END:\n",
         for c in 0..self.cin {
             for ky in 0..3 {
                 // 4 个连续输出像素共享同一条 4 元素输入条带。一次 v2 对加载
-                // 后，3 个 kx × 4 个像素的 12 次 FMA 全部复用这 4 个寄存器。
+                // 后，3 个 kx × 4 个像素的 12 次 FMA 全部复用这 4 个寄存器；
+                // 每个线程处理 oc_per_thread 个 oc，条带在多个 oc 之间继续复用。
                 writeln!(
                     compute,
                     "    mul.lo.u32 %rTmp, %rR{ky}, {tin};\n\
@@ -502,48 +513,79 @@ V_LOAD_W_END:\n",
                 .expect("写入 vec4 input strip load");
                 for kx in 0..3 {
                     let tap = ky * 3 + kx;
-                    writeln!(
-                        compute,
-                        "    mul.lo.u32 %rTmp, %rOcLocal, {cin9};\n\
+                    for o in 0..oc_per_thread {
+                        writeln!(
+                            compute,
+                            "    mul.lo.u32 %rTmp, %rOcGroup, {group_stride};\n\
     add.u32 %rTmp, %rTmp, {w_idx};\n\
     mul.wide.u32 %rdOff, %rTmp, 4;\n\
     add.u64 %rdTmp, %rdSW, %rdOff;\n\
-    ld.shared.f32 %fW, [%rdTmp];\n",
-                        cin9 = cin9,
-                        w_idx = c * 9 + tap,
-                    )
-                    .expect("写入 vec4 weight load");
-                    for j in 0..4 {
-                        let rel = (j + kx + 1) / 2;
-                        writeln!(
-                            compute,
-                            "    fma.rn.f32 %fAcc{j}, %fI{rel}, %fW, %fAcc{j};\n",
-                            j = j,
-                            rel = rel,
+    ld.shared.f32 %fW{o}, [%rdTmp];\n",
+                            o = o,
+                            group_stride = oc_per_thread * cin9,
+                            w_idx = o * cin9 + c * 9 + tap,
                         )
-                        .expect("写入 vec4 compute");
+                        .expect("写入 vec4 weight load");
+                        for j in 0..4 {
+                            let rel = (j + kx + 1) / 2;
+                            let acc = o * 4 + j;
+                            writeln!(
+                                compute,
+                                "    fma.rn.f32 %fAcc{acc}, %fI{rel}, %fW{o}, %fAcc{acc};\n",
+                                acc = acc,
+                                rel = rel,
+                                o = o,
+                            )
+                            .expect("写入 vec4 compute");
+                        }
                     }
                 }
             }
         }
 
         let mut epilogue = String::new();
-        for j in 0..4 {
+        for o in 0..oc_per_thread {
             writeln!(
                 epilogue,
-                "    mov.f32 %fT{j}, %fAcc{j};\n\
-    mul.f32 %fT{j}, %fT{j}, %fScale;\n\
-    add.f32 %fT{j}, %fT{j}, %fBias;\n\
-    mul.f32 %fT{j}, %fT{j}, %fGa;\n\
-    add.f32 %fT{j}, %fT{j}, %fGb;\n\
-    max.f32 %fT{j}, %fT{j}, 0f00000000;\n",
-                j = j
+                "    mul.wide.u32 %rdOff, %rOc{o}, 4;\n\
+    add.u64 %rdTmp, %rd3, %rdOff;\n\
+    ld.global.f32 %fScale{o}, [%rdTmp];\n\
+    add.u64 %rdTmp, %rd4, %rdOff;\n\
+    ld.global.f32 %fBias{o}, [%rdTmp];\n\
+    add.u64 %rdTmp, %rd5, %rdOff;\n\
+    ld.global.f32 %fGa{o}, [%rdTmp];\n\
+    add.u64 %rdTmp, %rd6, %rdOff;\n\
+    ld.global.f32 %fGb{o}, [%rdTmp];\n\
+    mul.wide.u32 %rdOff, %rOut{o}, 4;\n\
+    add.u64 %rdTmp, %rd7, %rdOff;\n",
+                o = o
             )
-            .expect("写入 vec4 epilogue");
+            .expect("写入 vec4 epilogue scale loads");
+            for j in 0..4 {
+                let idx = o * 4 + j;
+                writeln!(
+                    epilogue,
+                    "    mov.f32 %fT{idx}, %fAcc{idx};\n\
+    mul.f32 %fT{idx}, %fT{idx}, %fScale{o};\n\
+    add.f32 %fT{idx}, %fT{idx}, %fBias{o};\n\
+    mul.f32 %fT{idx}, %fT{idx}, %fGa{o};\n\
+    add.f32 %fT{idx}, %fT{idx}, %fGb{o};\n\
+    max.f32 %fT{idx}, %fT{idx}, 0f00000000;\n",
+                    idx = idx,
+                    o = o,
+                )
+                .expect("写入 vec4 epilogue");
+            }
+            writeln!(
+                epilogue,
+                "    st.global.v4.f32 [%rdTmp], {{%fT{t0}, %fT{t1}, %fT{t2}, %fT{t3}}};\n",
+                t0 = o * 4,
+                t1 = o * 4 + 1,
+                t2 = o * 4 + 2,
+                t3 = o * 4 + 3,
+            )
+            .expect("写入 vec4 vector store");
         }
-        epilogue.push_str(
-            "    st.global.v4.f32 [%rdTmp], {%fT0, %fT1, %fT2, %fT3};\n",
-        );
 
         let ptx = format!(
             ".version 8.0\n\
@@ -561,12 +603,14 @@ V_LOAD_W_END:\n",
 {{\n\
     .reg .pred %p1;\n\
     .reg .u32 %rI, %rC, %rR, %rCC, %rRem, %rTmp, %rIdx, %rWordOff, %rShiftN, %rShift,\n\
-        %rWordIdx, %rWord, %rOc, %rOcLocal, %rK, %rOy0, %rOx0, %rPy, %rPx0, %rY, %rX0,\n\
-        %rOut, %rR0, %rR1, %rR2, %rCBase;\n\
+        %rWordIdx, %rWord, %rOc, %rOcLocal, %rOcGroup, %rOcBase, %rOc0, %rOc1, %rK, %rOy0, %rOx0, %rPy,\n\
+        %rPx0, %rY, %rX0, %rOutBase, %rOut0, %rOut1, %rR0, %rR1, %rR2, %rCBase;\n\
     .reg .s32 %sC, %sR, %sCC, %sGY, %sGX, %sIdx, %sTmp, %sBy, %sBx, %sW;\n\
     .reg .u64 %rd1, %rd2, %rd3, %rd4, %rd5, %rd6, %rd7, %rdSIn, %rdSW, %rdOff, %rdTmp;\n\
-    .reg .f32 %fV, %fW, %fT0, %fT1, %fT2, %fT3, %fScale, %fBias, %fGa, %fGb,\n\
-        %fI0, %fI1, %fI2, %fI3, %fAcc0, %fAcc1, %fAcc2, %fAcc3;\n\n\
+    .reg .f32 %fV, %fW0, %fW1, %fT0, %fT1, %fT2, %fT3, %fT4, %fT5, %fT6, %fT7,\n\
+        %fScale0, %fScale1, %fBias0, %fBias1, %fGa0, %fGa1, %fGb0, %fGb1,\n\
+        %fI0, %fI1, %fI2, %fI3, %fAcc0, %fAcc1, %fAcc2, %fAcc3,\n\
+        %fAcc4, %fAcc5, %fAcc6, %fAcc7;\n\n\
     .shared .align 16 .b8 s_in[{shared_in_bytes}];\n\
     .shared .align 16 .b8 s_w[{shared_w_bytes}];\n\n\
     ld.param.u64 %rd1, [inp];\n\
@@ -603,35 +647,33 @@ V_LOAD_W_END:\n",
 {load_in}\n\
 {load_w}\n\
     bar.sync 0;\n\n\
-    mov.u32 %rOcLocal, %tid.x;\n\
-    shr.u32 %rOcLocal, %rOcLocal, 6;\n\
-    mov.u32 %rOc, %ctaid.z;\n\
-    mul.lo.u32 %rOc, %rOc, {oc_per_block};\n\
-    add.u32 %rOc, %rOc, %rOcLocal;\n\
+    mov.u32 %rOcGroup, %tid.x;\n\
+    shr.u32 %rOcGroup, %rOcGroup, 6;\n\
+    mov.u32 %rTmp, %ctaid.z;\n\
+    mul.lo.u32 %rTmp, %rTmp, {oc_per_block};\n\
+    mul.lo.u32 %rOcBase, %rOcGroup, {oc_per_thread};\n\
+    add.u32 %rOcBase, %rTmp, %rOcBase;\n\
+    add.u32 %rOc0, %rOcBase, 0;\n\
+    add.u32 %rOc1, %rOcBase, 1;\n\
     mov.f32 %fAcc0, 0f00000000;\n\
     mov.f32 %fAcc1, 0f00000000;\n\
     mov.f32 %fAcc2, 0f00000000;\n\
     mov.f32 %fAcc3, 0f00000000;\n\
+    mov.f32 %fAcc4, 0f00000000;\n\
+    mov.f32 %fAcc5, 0f00000000;\n\
+    mov.f32 %fAcc6, 0f00000000;\n\
+    mov.f32 %fAcc7, 0f00000000;\n\
 {compute}\n\
     mov.u32 %rY, %rPy;\n\
     add.u32 %rY, %rY, %rOy0;\n\
     mov.u32 %rX0, %rPx0;\n\
     add.u32 %rX0, %rX0, %rOx0;\n\
-    mul.lo.u32 %rOut, %rOc, {out_plane};\n\
     mul.lo.u32 %rTmp, %rY, {w};\n\
-    add.u32 %rOut, %rOut, %rTmp;\n\
-    add.u32 %rOut, %rOut, %rX0;\n\n\
-    mul.wide.u32 %rdOff, %rOc, 4;\n\
-    add.u64 %rdTmp, %rd3, %rdOff;\n\
-    ld.global.f32 %fScale, [%rdTmp];\n\
-    add.u64 %rdTmp, %rd4, %rdOff;\n\
-    ld.global.f32 %fBias, [%rdTmp];\n\
-    add.u64 %rdTmp, %rd5, %rdOff;\n\
-    ld.global.f32 %fGa, [%rdTmp];\n\
-    add.u64 %rdTmp, %rd6, %rdOff;\n\
-    ld.global.f32 %fGb, [%rdTmp];\n\
-    mul.wide.u32 %rdOff, %rOut, 4;\n\
-    add.u64 %rdTmp, %rd7, %rdOff;\n\
+    add.u32 %rOutBase, %rTmp, %rX0;\n\
+    mul.lo.u32 %rOut0, %rOc0, {out_plane};\n\
+    add.u32 %rOut0, %rOut0, %rOutBase;\n\
+    mul.lo.u32 %rOut1, %rOc1, {out_plane};\n\
+    add.u32 %rOut1, %rOut1, %rOutBase;\n\
     {epilogue}\
 DONE:\n\
     ret;\n\
@@ -646,6 +688,7 @@ DONE:\n\
             out_plane = self.h * self.w,
             w = self.w,
             oc_per_block = oc_per_block,
+            oc_per_thread = oc_per_thread,
         );
         Ok(ptx)
     }

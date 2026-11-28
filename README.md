@@ -166,10 +166,12 @@ let ptx = expr.lower_ptx("fused_add3", 3)?;
 各算 4 个连续输出，共 256 线程；4 个输出复用一条输入条带（两次
 `ld.shared.v2.f32`），输出用 `st.global.v4.f32` 写回。要求 `cout` 是 4 的倍数。
 `lower_ptx_tiled_vec4_oc8` 是 8 个输出通道、512 线程的备选版：
-小尺寸略快，512×512 以上因占用率下降反而慢 7%–16%，默认不用。
+小尺寸略快，512×512 以上因占用率下降反而慢 8%–20%，默认不用。
+`lower_ptx_tiled_vec4_oc8_pair` 用 256 线程、每线程 2 个 oc 的 8 累加器版本，
+把同一条输入条带复用给第二个 oc；512×512 以上比 vec4 再快 **1.20–1.22×**。
 `cargo test -p gpulib-trit --test conv_fusion_cuda` 做 CPU 对照；
 `cargo run --release -p gpulib-trit --example bench_conv_tiled [边长]` 对照
-naive/tiled/vec4/oc8；1024×1024 cout=8 cin=16 上 vec4 比 tiled 快 **2.96×**。
+naive/tiled/vec4/oc8/pair；1024×1024 cout=8 cin=16 上 pair 比 tiled 快 **3.59×**。
 
 ## 多后端：每厂商一条独立路径
 

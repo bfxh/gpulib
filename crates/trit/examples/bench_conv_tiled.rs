@@ -115,6 +115,13 @@ fn main() {
         "conv_vec4_oc8",
         [512, 1, 1],
     );
+    let vec4_oc8_pair = compile(
+        &dev,
+        spec.lower_ptx_tiled_vec4_oc8_pair("conv_vec4_oc8_pair")
+            .expect("vec4 oc8 pair"),
+        "conv_vec4_oc8_pair",
+        [256, 1, 1],
+    );
 
     let total = (spec.cout * out_plane) as u32;
     let naive_groups = [total.div_ceil(256), 1, 1];
@@ -129,6 +136,7 @@ fn main() {
         (spec.h / 16) as u32,
         (spec.cout / 8) as u32,
     ];
+    let vec4_oc8_pair_groups = vec4_oc8_groups;
     let buffers = [bi, bw, bs, bb, bga, bgb, bo];
 
     let naive_time = bench(
@@ -160,9 +168,17 @@ fn main() {
         },
         3,
     );
+    let vec4_oc8_pair_time = bench(
+        || {
+            dev.dispatch(vec4_oc8_pair, &buffers, vec4_oc8_pair_groups)
+                .expect("vec4 oc8 pair dispatch");
+            dev.sync().expect("vec4 oc8 pair sync");
+        },
+        3,
+    );
 
     println!(
-        "conv {}x{} cout={} cin={}: naive {:.3} ms, tiled {:.3} ms, vec4 {:.3} ms, vec4_oc8 {:.3} ms | tiled/naive {:.2}×, vec4/naive {:.2}×, vec4/tiled {:.2}×, oc8/tiled {:.2}×, oc8/vec4 {:.2}×",
+        "conv {}x{} cout={} cin={}: naive {:.3} ms, tiled {:.3} ms, vec4 {:.3} ms, oc8 {:.3} ms, oc8_pair {:.3} ms | vec4/tiled {:.2}×, oc8/vec4 {:.2}×, pair/vec4 {:.2}×",
         spec.h,
         spec.w,
         spec.cout,
@@ -171,11 +187,10 @@ fn main() {
         tiled_time * 1e3,
         vec4_time * 1e3,
         vec4_oc8_time * 1e3,
-        naive_time / tiled_time,
-        naive_time / vec4_time,
+        vec4_oc8_pair_time * 1e3,
         tiled_time / vec4_time,
-        tiled_time / vec4_oc8_time,
         vec4_time / vec4_oc8_time,
+        vec4_time / vec4_oc8_pair_time,
     );
 
     for b in [bi, bw, bs, bb, bga, bgb, bo] {

@@ -614,37 +614,38 @@ q8 输出走 `lower_ptx_q8`（`cvt.rni.s32.f32` + clamp + `st.global.s8`），
 `conv_tiled.wgsl` 的 packed i8 布局读取，epilogue `max((acc*scale+bias)*ga+gb, 0)`
 在同一个 kernel 里。
 
-三个版本：
+四个版本：
 
 | 版本 | 映射 | 输入/权重复用 |
 |---|---|---|
 | `lower_ptx` | 一线程一个输出像素 | 每线程直接读全局，naive |
 | `lower_ptx_tiled` | 16×16 tile，一个 block 一个输出通道 | 输入 tile + 该通道权重进 shared |
 | `lower_ptx_tiled_vec4` | 16×16 tile，一个 block 4 个输出通道；每线程 4 个连续像素 | 输入 tile 共享给 4 oc；4 个输出复用同一条 4 元素输入条带，`ld.shared.v2` 一次加载、12 次 FMA 复用 |
-| `lower_ptx_tiled_vec4_oc8` | 同上，但 block 8 个输出通道、512 线程 | 输入 tile 共享给 8 oc；线程翻倍，shared/寄存器压力也更高 |
+| `lower_ptx_tiled_vec4_oc8` | 同上，但 block 8 个输出通道、512 线程 | 输入 tile 共享给 8 oc；线程翻倍，占用率下降 |
+| `lower_ptx_tiled_vec4_oc8_pair` | 同上，但 256 线程、每线程 2 个 oc（8 个累加器） | 输入条带在 2 个 oc 间继续复用；线程数不变，寄存器压力上升 |
 
 `tests/conv_fusion_cuda.rs` 覆盖 naive、tiled cin=4、tiled cin=8、vec4 cin=4、
-vec4 cin=8/cout=8、vec4 oc8 六种 CPU 对照。
-`bench_conv_tiled` 支持可选边长参数（默认 1024，必须是 16 的倍数）。GPU 空闲时
-在 `cout=8, cin=16` 上三档尺寸（GPU 空闲，同一轮基准）：
+vec4 cin=8/cout=8、vec4 oc8、vec4 oc8 pair 七种 CPU 对照。
+`bench_conv_tiled` 支持可选边长参数（默认 1024，必须是 16 的倍数）。
+大尺寸 `cout=8, cin=16`（GPU 低占用，同一轮基准）：
 
-| 边长 | naive | tiled | vec4 | oc8 | tiled/naive | vec4/tiled | oc8/vec4 |
+| 边长 | naive | tiled | vec4 | oc8 | oc8_pair | vec4/tiled | pair/vec4 |
 |---:|---:|---:|---:|---:|---:|---:|---:|
-| 128 | 0.071 ms | 0.040 ms | 0.021 ms | 0.020 ms | 1.76× | **1.93×** | 1.03× |
-| 512 | 0.738 ms | 0.325 ms | 0.118 ms | 0.127 ms | 2.27× | **2.75×** | 0.93× |
-| 1024 | 2.908 ms | 1.252 ms | 0.424 ms | 0.506 ms | 2.32× | **2.96×** | 0.84× |
-| WSL2 1024 | 2.966 ms | 1.312 ms | 0.466 ms | 0.511 ms | 2.26× | **2.81×** | 0.91× |
+| 512 | 0.680 ms | 0.305 ms | 0.116 ms | 0.126 ms | **0.097 ms** | 2.62× | **1.20×** |
+| 1024 | 2.642 ms | 1.142 ms | 0.389 ms | 0.467 ms | **0.318 ms** | **2.93×** | **1.22×** |
+| WSL2 1024 | 2.744 ms | 1.157 ms | 0.401 ms | 0.482 ms | **0.330 ms** | 2.88× | **1.22×** |
 
-4 oc/block 的 vec4 是主路径：1024×1024 上比 tiled 快 **2.96×**、比 naive 快
-**6.86×**。8 oc/block（512 线程）只在 128×128 这种小尺寸上快 3%，512 以上反而
-慢 7%–16%——线程翻倍带来的占用率下降盖过了输入复用收益，因此不作为默认路径，
-保留为可对比的备选内核。
+`oc8_pair` 现在是 512×512 以上的主路径：1024×1024 上比 vec4 快 **1.22×**、
+比 tiled 快 **3.59×**、比 naive 快 **8.31×**。4 oc 的 vec4 仍是 `cout%8!=0`
+时的路径；8 oc/512 线程的 `oc8` 因占用率下降，512 以上比 vec4 慢 8%–20%，
+只保留为对比。128×128 的小尺寸会被外部占用下的固定调度开销淹没，本轮没有
+可信的 pair 结论，不写进表。
 
 vec4 的输入复用不是理论账：4 个连续输出在同一个 `c/ky` 下只需要 4 个输入
 元素（之前是 12 次 scalar `ld.shared`），代码用两次 `ld.shared.v2.f32` 装进
 `%fI0..3`，12 次 FMA 全部复用这四个寄存器；输出再用一条 `st.global.v4.f32`
-写回 4 个连续像素。shared 输入 load 从每输出 144 次降到 48 次，权重仍是
-36 次。
+写回 4 个连续像素。pair 版再把这条输入条带复用给第二个 oc，shared 输入 load
+从每输出 48 次降到 24 次，权重仍是 36 次。
 
 ## 剩余优化
 
