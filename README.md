@@ -69,6 +69,7 @@ cargo test -p gpulib-trit --test fusion_cuda
 cargo test -p gpulib-trit --test fusion_q8_cuda
 cargo test -p gpulib-trit --test conv_fusion_cuda
 cargo run --release -p gpulib-trit --example bench_ir_fusion
+cargo run --release -p gpulib-trit --example bench_conv_tiled
 pwsh scripts/conformance-trit.ps1
 
 # 当前设备能力（Caps）
@@ -158,9 +159,11 @@ let ptx = expr.lower_ptx("fused_add3", 3)?;
 `cargo test -p gpulib-trit --test fusion_q8_cuda` 对照 i8 结果。
 
 `crates/trit/src/conv.rs` 是 conv epilogue 原型：2x 上采样 3×3、packed i8 权重、
-`max((acc*scale+bias)*ga+gb, 0)` 全部在一个 naive PTX kernel 里；
-`cargo test -p gpulib-trit --test conv_fusion_cuda` 做 CPU 对照。它是正确性内核，
-不是 tiled 性能内核。
+`max((acc*scale+bias)*ga+gb, 0)` 全部在一个 PTX kernel 里。
+`lower_ptx` 是一线程一输出像素的 naive 版；`lower_ptx_tiled` 用 16×16 输出 tile，
+把输入 tile 和当前输出通道的权重搬进 shared memory。要求 `h/w` 是 16 的倍数。
+`cargo test -p gpulib-trit --test conv_fusion_cuda` 做 CPU 对照；
+`cargo run --release -p gpulib-trit --example bench_conv_tiled` 对照 naive/tiled。
 
 ## 多后端：每厂商一条独立路径
 

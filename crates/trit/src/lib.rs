@@ -6,8 +6,9 @@
 //!
 //! `fusion` 模块是最小元素级融合 IR：`Add/Sub/Mul/Relu` 表达式树 →
 //! 一个 CUDA PTX kernel（可选 q8 输出）。`conv` 模块把 2x 上采样 3×3 conv +
-//! bias/affine/ReLU 的 epilogue 放进一个 naive PTX kernel，先验证真实卷积链
-//! 能融进同一份 PTX；性能版仍需 tiled 内核，不是完整 Trit 编译器。
+//! bias/affine/ReLU 的 epilogue 放进同一份 PTX：naive 版一线程一输出，tiled 版用
+//! 16×16 tile + shared memory 复用输入。性能版仍需进一步向量化 / 多输出，
+//! 不是完整 Trit 编译器。
 
 pub mod conv;
 pub mod fusion;

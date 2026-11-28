@@ -610,10 +610,26 @@ q8 输出走 `lower_ptx_q8`（`cvt.rni.s32.f32` + clamp + `st.global.s8`），
 
 ### conv + bias + ReLU PTX
 
-`crates/trit/src/conv.rs` 生成 2x 上采样 3×3 conv 的 naive PTX，权重按
+`crates/trit/src/conv.rs` 生成 2x 上采样 3×3 conv 的 PTX，权重按
 `conv_tiled.wgsl` 的 packed i8 布局读取，epilogue `max((acc*scale+bias)*ga+gb, 0)`
-在同一个 kernel 里。`tests/conv_fusion_cuda.rs` 用 cout=cin=4、8×8 输出做
-CPU 对照通过。它只验证融合正确性，性能内核仍是 tiled conv。
+在同一个 kernel 里。
+
+两个版本：
+
+| 版本 | 映射 | 输入复用 |
+|---|---|---|
+| `lower_ptx` | 一线程一个输出像素 | 每线程直接读全局，naive |
+| `lower_ptx_tiled` | 16×16 输出 tile，一个 block 一个输出通道 | 输入 tile + 该通道权重进 shared memory |
+
+`tests/conv_fusion_cuda.rs` 覆盖 naive、tiled cin=4、tiled cin=8 三种 CPU 对照。
+`bench_conv_tiled` 在 `h=w=128, cout=8, cin=16` 上：
+
+| naive | tiled | tiled/naive |
+|---:|---:|---:|
+| 0.069 ms | 0.040 ms | **1.73×** |
+
+tiled 版仍然是一线程一个输出像素、没有向量化；它只证明 shared-memory 复用
+能把这个 naive 卷积链拉回来一截，不是最终性能内核。
 
 ## 剩余优化
 

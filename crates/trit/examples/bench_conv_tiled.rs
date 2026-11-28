@@ -1,0 +1,127 @@
+//! 同一份 2x conv + bias + ReLU 计算，naive 全局读 vs 16×16 shared-memory tile。
+//!
+//! 只测 dispatch + sync，不包含上传/编译。正确性由 `tests/conv_fusion_cuda.rs` 覆盖。
+
+use gpulib_core::{BindingKind, Device, Kernel, KernelSource, PipelineId};
+use gpulib_cuda::CudaDevice;
+use gpulib_trit::conv::Conv2xFusedSpec;
+use std::time::Instant;
+
+fn bench<F: FnMut()>(mut f: F, iters: usize) -> f64 {
+    f();
+    let mut best = f64::INFINITY;
+    for _ in 0..iters {
+        let start = Instant::now();
+        f();
+        best = best.min(start.elapsed().as_secs_f64());
+    }
+    best
+}
+
+fn compile(dev: &CudaDevice, ptx: String, entry: &str) -> PipelineId {
+    dev.compile(&Kernel {
+        source: KernelSource::Ptx(ptx),
+        entry: entry.to_string(),
+        workgroup: [256, 1, 1],
+        bindings: vec![BindingKind::Storage; 7],
+    })
+    .expect("compile conv")
+}
+
+fn main() {
+    let dev = match CudaDevice::new() {
+        Ok(d) => d,
+        Err(e) => {
+            eprintln!("skip conv bench：{e}");
+            return;
+        }
+    };
+
+    let spec = Conv2xFusedSpec {
+        cout: 8,
+        cin: 16,
+        h: 128,
+        w: 128,
+    };
+    let ih = spec.h / 2;
+    let iw = spec.w / 2;
+    let in_plane = ih * iw;
+    let out_plane = spec.h * spec.w;
+
+    let input: Vec<f32> = (0..spec.cin * in_plane)
+        .map(|i| (i as f32) * 0.0001 - 3.0)
+        .collect();
+    let raw_weights: Vec<i8> = (0..spec.cout * spec.cin * 9)
+        .map(|i| ((i * 7) % 9) as i8 - 4)
+        .collect();
+    let weights: Vec<u32> = raw_weights
+        .chunks(4)
+        .map(|c| {
+            let mut w = 0u32;
+            for (i, &v) in c.iter().enumerate() {
+                w |= ((v as u8) as u32) << (i * 8);
+            }
+            w
+        })
+        .collect();
+    let scale = vec![0.5f32; spec.cout];
+    let bias = vec![0.0f32; spec.cout];
+    let ga = vec![1.0f32; spec.cout];
+    let gb = vec![0.0f32; spec.cout];
+
+    let bi = dev.create_buffer(input.len() * 4).expect("input");
+    let bw = dev.create_buffer(weights.len() * 4).expect("weights");
+    let bs = dev.create_buffer(scale.len() * 4).expect("scale");
+    let bb = dev.create_buffer(bias.len() * 4).expect("bias");
+    let bga = dev.create_buffer(ga.len() * 4).expect("ga");
+    let bgb = dev.create_buffer(gb.len() * 4).expect("gb");
+    let bo = dev.create_buffer(spec.cout * out_plane * 4).expect("out");
+    dev.upload(bi, bytemuck::cast_slice(&input)).expect("upload input");
+    dev.upload(bw, bytemuck::cast_slice(&weights)).expect("upload weights");
+    dev.upload(bs, bytemuck::cast_slice(&scale)).expect("upload scale");
+    dev.upload(bb, bytemuck::cast_slice(&bias)).expect("upload bias");
+    dev.upload(bga, bytemuck::cast_slice(&ga)).expect("upload ga");
+    dev.upload(bgb, bytemuck::cast_slice(&gb)).expect("upload gb");
+
+    let naive = compile(&dev, spec.lower_ptx("conv_naive").expect("naive"), "conv_naive");
+    let tiled = compile(
+        &dev,
+        spec.lower_ptx_tiled("conv_tiled").expect("tiled"),
+        "conv_tiled",
+    );
+
+    let total = (spec.cout * out_plane) as u32;
+    let naive_groups = [total.div_ceil(256), 1, 1];
+    let tiled_groups = [(spec.w / 16) as u32, (spec.h / 16) as u32, spec.cout as u32];
+    let buffers = [bi, bw, bs, bb, bga, bgb, bo];
+
+    let naive_time = bench(
+        || {
+            dev.dispatch(naive, &buffers, naive_groups).expect("naive dispatch");
+            dev.sync().expect("naive sync");
+        },
+        3,
+    );
+    let tiled_time = bench(
+        || {
+            dev.dispatch(tiled, &buffers, tiled_groups).expect("tiled dispatch");
+            dev.sync().expect("tiled sync");
+        },
+        3,
+    );
+
+    println!(
+        "conv {}x{} cout={} cin={}: naive {:.3} ms, tiled {:.3} ms, tiled/naive {:.2}×",
+        spec.h,
+        spec.w,
+        spec.cout,
+        spec.cin,
+        naive_time * 1e3,
+        tiled_time * 1e3,
+        naive_time / tiled_time,
+    );
+
+    for b in [bi, bw, bs, bb, bga, bgb, bo] {
+        dev.destroy_buffer(b).expect("destroy");
+    }
+}

@@ -1,7 +1,6 @@
 //! conv3x3(2x) + scale/bias + affine + ReLU 的 CUDA 正确性测试。
 //!
-//! 这是 naive 每线程一个输出像素的 PTX lowering，用来验证 epilogue 真的进了
-//! 同一个 kernel；性能版仍然是 tiled conv。
+//! naive 每线程一个输出像素版，以及 16×16 shared-memory tile 版。
 
 use gpulib_core::{BindingKind, Device, Kernel, KernelSource};
 use gpulib_cuda::CudaDevice;
@@ -29,15 +28,8 @@ fn pack_i8(vals: &[i8]) -> Vec<u32> {
         .collect()
 }
 
-#[test]
-fn conv_bias_relu_matches_cpu() {
+fn check(spec: Conv2xFusedSpec, tiled: bool) {
     let dev = cuda();
-    let spec = Conv2xFusedSpec {
-        cout: 4,
-        cin: 4,
-        h: 8,
-        w: 8,
-    };
     let ih = spec.h / 2;
     let iw = spec.w / 2;
     let in_plane = ih * iw;
@@ -60,7 +52,18 @@ fn conv_bias_relu_matches_cpu() {
     let ga: Vec<f32> = (0..spec.cout).map(|oc| 1.0 + oc as f32 * 0.05).collect();
     let gb: Vec<f32> = (0..spec.cout).map(|oc| -0.15 * oc as f32).collect();
 
-    let ptx = spec.lower_ptx("conv_bias_relu").expect("lower conv");
+    let ptx = if tiled {
+        spec.lower_ptx_tiled("conv_bias_relu_tiled")
+            .expect("lower tiled conv")
+    } else {
+        spec.lower_ptx("conv_bias_relu").expect("lower conv")
+    };
+    let entry = if tiled {
+        "conv_bias_relu_tiled"
+    } else {
+        "conv_bias_relu"
+    };
+
     let bi = dev.create_buffer(input.len() * 4).expect("input");
     let bw = dev.create_buffer(packed.len() * 4).expect("weights");
     let bs = dev.create_buffer(scale.len() * 4).expect("scale");
@@ -78,18 +81,20 @@ fn conv_bias_relu_matches_cpu() {
 
     let kernel = Kernel {
         source: KernelSource::Ptx(ptx),
-        entry: "conv_bias_relu".into(),
+        entry: entry.into(),
         workgroup: [256, 1, 1],
         bindings: vec![BindingKind::Storage; 7],
     };
     let pipe = dev.compile(&kernel).expect("compile conv");
-    let total = (spec.cout * out_plane) as u32;
-    dev.dispatch(
-        pipe,
-        &[bi, bw, bs, bb, bga, bgb, bo],
-        [total.div_ceil(256), 1, 1],
-    )
-    .expect("dispatch conv");
+
+    let groups = if tiled {
+        [(spec.w / 16) as u32, (spec.h / 16) as u32, spec.cout as u32]
+    } else {
+        let total = (spec.cout * out_plane) as u32;
+        [total.div_ceil(256), 1, 1]
+    };
+    dev.dispatch(pipe, &[bi, bw, bs, bb, bga, bgb, bo], groups)
+        .expect("dispatch conv");
     dev.sync().expect("sync");
 
     let got: Vec<f32> = bytemuck::cast_slice(&dev.download(bo).expect("download")).to_vec();
@@ -109,15 +114,53 @@ fn conv_bias_relu_matches_cpu() {
                         }
                     }
                 }
-                let expected =
-                    ((acc * scale[oc] + bias[oc]) * ga[oc] + gb[oc]).max(0.0);
+                let expected = ((acc * scale[oc] + bias[oc]) * ga[oc] + gb[oc]).max(0.0);
                 let idx = oc * out_plane + y * spec.w + x;
                 assert!(
                     (got[idx] - expected).abs() <= 1e-3,
-                    "oc={oc} y={y} x={x}: got {}, expected {expected}",
+                    "tiled={tiled} oc={oc} y={y} x={x}: got {}, expected {expected}",
                     got[idx]
                 );
             }
         }
     }
+}
+
+#[test]
+fn conv_bias_relu_naive_matches_cpu() {
+    check(
+        Conv2xFusedSpec {
+            cout: 4,
+            cin: 4,
+            h: 8,
+            w: 8,
+        },
+        false,
+    );
+}
+
+#[test]
+fn conv_bias_relu_tiled_matches_cpu() {
+    check(
+        Conv2xFusedSpec {
+            cout: 4,
+            cin: 4,
+            h: 32,
+            w: 32,
+        },
+        true,
+    );
+}
+
+#[test]
+fn conv_bias_relu_tiled_cin8_matches_cpu() {
+    check(
+        Conv2xFusedSpec {
+            cout: 2,
+            cin: 8,
+            h: 48,
+            w: 48,
+        },
+        true,
+    );
 }
