@@ -6,7 +6,14 @@ use gpulib_cuda::CudaDevice;
 use gpulib_trit::gemm::TritGemmSpec;
 use std::time::Instant;
 
-fn bench(dev: &CudaDevice, pipe: gpulib_core::PipelineId, m: usize, n: usize, k: usize) -> f64 {
+fn bench(
+    dev: &CudaDevice,
+    pipe: gpulib_core::PipelineId,
+    m: usize,
+    n: usize,
+    k: usize,
+    epilogue: bool,
+) -> f64 {
     let words = k / 32;
     let bwp = dev.create_buffer(m * words * 4).expect("wpos");
     let bwn = dev.create_buffer(m * words * 4).expect("wneg");
@@ -26,8 +33,20 @@ fn bench(dev: &CudaDevice, pipe: gpulib_core::PipelineId, m: usize, n: usize, k:
     dev.upload(bp, bytemuck::cast_slice(&[m as u32, n as u32, words as u32]))
         .expect("upload params");
 
+    let mut bufs = vec![bwp, bwn, bxp, bxn, bp];
+    if epilogue {
+        let bs = dev.create_buffer(m * 4).expect("scale");
+        let bb = dev.create_buffer(m * 4).expect("bias");
+        let scale = vec![0.5f32; m];
+        let bias = vec![0.25f32; m];
+        dev.upload(bs, bytemuck::cast_slice(&scale)).expect("upload scale");
+        dev.upload(bb, bytemuck::cast_slice(&bias)).expect("upload bias");
+        bufs.push(bs);
+        bufs.push(bb);
+    }
+    bufs.push(by);
+
     let groups = [(n as u32).div_ceil(16), (m as u32).div_ceil(16), 1];
-    let bufs = [bwp, bwn, bxp, bxn, bp, by];
     dev.dispatch(pipe, &bufs, groups).expect("warmup");
     dev.sync().expect("warmup sync");
 
@@ -75,17 +94,40 @@ fn main() {
             bindings: vec![BindingKind::Storage; 6],
         })
         .expect("compile shared gemm");
+    let global_epi = dev
+        .compile(&Kernel {
+            source: KernelSource::Ptx(spec.lower_ptx_epilogue("trit_gemm_epi").expect("PTX")),
+            entry: "trit_gemm_epi".into(),
+            workgroup: [16, 16, 1],
+            bindings: vec![BindingKind::Storage; 8],
+        })
+        .expect("compile global+epilogue gemm");
+    let shared_epi = dev
+        .compile(&Kernel {
+            source: KernelSource::Ptx(
+                spec.lower_ptx_shared_epilogue("trit_gemm_shared_epi").expect("PTX"),
+            ),
+            entry: "trit_gemm_shared_epi".into(),
+            workgroup: [16, 16, 1],
+            bindings: vec![BindingKind::Storage; 8],
+        })
+        .expect("compile shared+epilogue gemm");
 
-    println!("trit GEMM  M×N×K          global ms   shared ms   shared/global");
+    println!("trit GEMM  M×N×K        global   shared   g+epi    s+epi   shared/global  s+epi/g+epi");
     for (m, n) in [(256usize, 256usize), (512, 512), (1024, 1024)] {
         let k = 4096usize;
-        let tg = bench(&dev, global, m, n, k);
-        let ts = bench(&dev, shared, m, n, k);
+        let tg = bench(&dev, global, m, n, k, false);
+        let ts = bench(&dev, shared, m, n, k, false);
+        let tge = bench(&dev, global_epi, m, n, k, true);
+        let tse = bench(&dev, shared_epi, m, n, k, true);
         println!(
-            "           {m:4}×{n:<4}×{k:<4}  {:>8.3}    {:>8.3}    {:>6.2}×",
+            "           {m:4}×{n:<4}×{k:<4}  {:>7.3}  {:>7.3}  {:>7.3}  {:>7.3}   {:>10.2}×  {:>12.2}×",
             tg * 1e3,
             ts * 1e3,
-            tg / ts
+            tge * 1e3,
+            tse * 1e3,
+            tg / ts,
+            tge / tse
         );
     }
 }

@@ -12,6 +12,7 @@ fn bench(
     m: usize,
     k: usize,
     reps: usize,
+    epilogue: bool,
 ) -> f64 {
     let words = k / 32;
     let bwpos = dev.create_buffer(m * words * 4).expect("wpos");
@@ -32,8 +33,20 @@ fn bench(
     dev.upload(bp, bytemuck::cast_slice(&[m as u32, words as u32]))
         .expect("upload params");
 
+    let mut bufs = vec![bwpos, bwneg, bxpos, bxneg, bp];
+    if epilogue {
+        let bs = dev.create_buffer(m * 4).expect("scale");
+        let bb = dev.create_buffer(m * 4).expect("bias");
+        let scale = vec![0.5f32; m];
+        let bias = vec![0.25f32; m];
+        dev.upload(bs, bytemuck::cast_slice(&scale)).expect("upload scale");
+        dev.upload(bb, bytemuck::cast_slice(&bias)).expect("upload bias");
+        bufs.push(bs);
+        bufs.push(bb);
+    }
+    bufs.push(by);
+
     let groups = [(m as u32).div_ceil(8), 1, 1];
-    let bufs = [bwpos, bwneg, bxpos, bxneg, bp, by];
     dev.dispatch(pipe, &bufs, groups).expect("warmup");
     dev.sync().expect("warmup sync");
 
@@ -72,15 +85,27 @@ fn main() {
             bindings: vec![BindingKind::Storage; 6],
         })
         .expect("compile gemv");
+    let pipe_epi = dev
+        .compile(&Kernel {
+            source: KernelSource::Ptx(spec.lower_ptx_epilogue("trit_gemv_epi").expect("PTX")),
+            entry: "trit_gemv_epi".into(),
+            workgroup: [256, 1, 1],
+            bindings: vec![BindingKind::Storage; 8],
+        })
+        .expect("compile gemv+epilogue");
 
-    println!("trit GEMV  M×K        µs/launch   words/s");
+    println!("trit GEMV  M×K        i32 µs   epi µs   epi/i32   words/s");
     for m in [256usize, 1024, 4096, 16384] {
         let k = 4096usize;
-        let t = bench(&dev, pipe, m, k, 100);
+        let reps = if m >= 4096 { 100 } else { 200 };
+        let t = bench(&dev, pipe, m, k, reps, false);
+        let te = bench(&dev, pipe_epi, m, k, reps, true);
         let words_per_s = (m * (k / 32)) as f64 / t;
         println!(
-            "          {m:5}×{k:<5}  {:>8.3} µs   {:.2} M/s",
+            "          {m:5}×{k:<5}  {:>7.3}  {:>7.3}   {:>6.2}×   {:.2} M/s",
             t * 1e6,
+            te * 1e6,
+            te / t,
             words_per_s / 1e6
         );
     }

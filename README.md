@@ -169,7 +169,8 @@ let ptx = expr.lower_ptx("fused_add3", 3)?;
 binding 增加到 8 个；同一测试文件覆盖 i32 与 f32 epilogue。
 `cargo run --release -p gpulib-trit --example bench_gemv` 量 launch 开销：
 1024/4096 行约 6.8/8.2 µs，16384 行 14.6 µs；小 shape 完全被 launch 盖住，
-这不是 GEMM 级吞吐。
+这不是 GEMM 级吞吐。同轮 epilogue 对照里小 m 在噪声内，16384 行约
+15.8 µs（+7%），epilogue 不是主要成本。
 
 `crates/trit/src/gemm.rs` 是三值 GEMM：W 行主序、X 列主序，均按 pos/neg
 双位平面打包；16×16 输出 tile、线程一输出，一个线程循环 words 做四次 `popc`。
@@ -182,9 +183,10 @@ shared（行跨度 33 word，避免 X 列线程 bank 冲突），要求 `k%1024=
 `max(acc * scale[row] + bias[row], 0)` 的 f32 输出，binding 增加到 8 个；
 `lower_ptx_shared_epilogue` 把同一 epilogue 接到 shared tile 版；
 `gemm_epilogue_cuda` 用 33×27×128 和 33×27×2048 做 CPU 对照。
-`bench_gemm` 的 global 版在 256/512/1024 方阵、K=4096 上约
-0.113/0.416/1.60 ms，逻辑 2.4–2.7 TMAC/s 量级；shared 版正确性已过，
-性能基准受当前外部 GPU 占用影响，暂不写绝对值。
+`bench_gemm` 在 256/512/1024 方阵、K=4096 上：global 约
+0.113–0.124 / 0.424–0.470 / 1.643–1.665 ms，shared 约 0.033–0.037 /
+0.113–0.124 / 0.415–0.432 ms，shared/global 稳定在 **3.3–4.0×**；
+shared+epilogue 与 shared 同量级，epilogue 基本免费。
 
 `crates/trit/src/conv.rs` 是 conv epilogue 原型：2x 上采样 3×3、packed i8 权重、
 `max((acc*scale+bias)*ga+gb, 0)` 全部在一个 PTX kernel 里。
