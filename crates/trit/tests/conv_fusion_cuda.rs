@@ -1,7 +1,7 @@
 //! conv3x3(2x) + scale/bias + affine + ReLU 的 CUDA 正确性测试。
 //!
 //! naive、16×16 tiled、4 oc/block vec4、8 oc/block 512 线程、8 oc/block
-//! 每线程 2 oc 五种 CUDA 路径的 CPU 对照。
+//! 每线程 2 oc，以及 pair batch=2 的 CPU 对照。
 
 use gpulib_core::{BindingKind, Device, Kernel, KernelSource};
 use gpulib_cuda::CudaDevice;
@@ -30,13 +30,19 @@ fn pack_i8(vals: &[i8]) -> Vec<u32> {
 }
 
 fn check(spec: Conv2xFusedSpec, mode: u8) {
+    check_batch(spec, mode, 1);
+}
+
+fn check_batch(spec: Conv2xFusedSpec, mode: u8, batch: usize) {
     let dev = cuda();
     let ih = spec.h / 2;
     let iw = spec.w / 2;
     let in_plane = ih * iw;
     let out_plane = spec.h * spec.w;
+    let in_batch = spec.cin * in_plane;
+    let out_batch = spec.cout * out_plane;
 
-    let input: Vec<f32> = (0..spec.cin * in_plane)
+    let input: Vec<f32> = (0..batch * in_batch)
         .map(|i| (i as f32) * 0.03125 - 1.0)
         .collect();
     let mut weights = vec![0i8; spec.cout * spec.cin * 9];
@@ -78,6 +84,11 @@ fn check(spec: Conv2xFusedSpec, mode: u8) {
                 .expect("lower vec4 oc8 pair tiled conv"),
             "conv_bias_relu_vec4_oc8_pair",
         ),
+        5 => (
+            spec.lower_ptx_tiled_vec4_oc8_pair_batch("conv_bias_relu_vec4_oc8_pair_batch", batch)
+                .expect("lower vec4 oc8 pair batch"),
+            "conv_bias_relu_vec4_oc8_pair_batch",
+        ),
         _ => unreachable!(),
     };
 
@@ -87,7 +98,7 @@ fn check(spec: Conv2xFusedSpec, mode: u8) {
     let bb = dev.create_buffer(bias.len() * 4).expect("bias");
     let bga = dev.create_buffer(ga.len() * 4).expect("ga");
     let bgb = dev.create_buffer(gb.len() * 4).expect("gb");
-    let bo = dev.create_buffer(spec.cout * out_plane * 4).expect("out");
+    let bo = dev.create_buffer(batch * out_batch * 4).expect("out");
 
     dev.upload(bi, bytemuck::cast_slice(&input)).expect("upload input");
     dev.upload(bw, bytemuck::cast_slice(&packed)).expect("upload weights");
@@ -114,6 +125,11 @@ fn check(spec: Conv2xFusedSpec, mode: u8) {
         2 => [(spec.w / 16) as u32, (spec.h / 16) as u32, (spec.cout / 4) as u32],
         3 => [(spec.w / 16) as u32, (spec.h / 16) as u32, (spec.cout / 8) as u32],
         4 => [(spec.w / 16) as u32, (spec.h / 16) as u32, (spec.cout / 8) as u32],
+        5 => [
+            (spec.w / 16) as u32,
+            (spec.h / 16) as u32,
+            (batch * (spec.cout / 8)) as u32,
+        ],
         _ => unreachable!(),
     };
     dev.dispatch(pipe, &[bi, bw, bs, bb, bga, bgb, bo], groups)
@@ -121,29 +137,34 @@ fn check(spec: Conv2xFusedSpec, mode: u8) {
     dev.sync().expect("sync");
 
     let got: Vec<f32> = bytemuck::cast_slice(&dev.download(bo).expect("download")).to_vec();
-    for oc in 0..spec.cout {
-        for y in 0..spec.h {
-            for x in 0..spec.w {
-                let mut acc = 0.0f32;
-                for c in 0..spec.cin {
-                    for ky in 0..3 {
-                        for kx in 0..3 {
-                            let (iy, ix) = spec.input_coord(y, x, ky, kx);
-                            if iy >= 0 && iy < ih as isize && ix >= 0 && ix < iw as isize {
-                                let k = c * 9 + ky * 3 + kx;
-                                acc += input[c * in_plane + iy as usize * iw + ix as usize]
-                                    * weights[oc * spec.cin * 9 + k] as f32;
+    for b in 0..batch {
+        for oc in 0..spec.cout {
+            for y in 0..spec.h {
+                for x in 0..spec.w {
+                    let mut acc = 0.0f32;
+                    for c in 0..spec.cin {
+                        for ky in 0..3 {
+                            for kx in 0..3 {
+                                let (iy, ix) = spec.input_coord(y, x, ky, kx);
+                                if iy >= 0 && iy < ih as isize && ix >= 0 && ix < iw as isize {
+                                    let k = c * 9 + ky * 3 + kx;
+                                    acc += input[b * in_batch
+                                        + c * in_plane
+                                        + iy as usize * iw
+                                        + ix as usize]
+                                        * weights[oc * spec.cin * 9 + k] as f32;
+                                }
                             }
                         }
                     }
+                    let expected = ((acc * scale[oc] + bias[oc]) * ga[oc] + gb[oc]).max(0.0);
+                    let idx = b * out_batch + oc * out_plane + y * spec.w + x;
+                    assert!(
+                        (got[idx] - expected).abs() <= 1e-3,
+                        "mode={mode} batch={b} oc={oc} y={y} x={x}: got {}, expected {expected}",
+                        got[idx]
+                    );
                 }
-                let expected = ((acc * scale[oc] + bias[oc]) * ga[oc] + gb[oc]).max(0.0);
-                let idx = oc * out_plane + y * spec.w + x;
-                assert!(
-                    (got[idx] - expected).abs() <= 1e-3,
-                    "mode={mode} oc={oc} y={y} x={x}: got {}, expected {expected}",
-                    got[idx]
-                );
             }
         }
     }
@@ -237,5 +258,19 @@ fn conv_bias_relu_vec4_oc8_pair_matches_cpu() {
             w: 32,
         },
         4,
+    );
+}
+
+#[test]
+fn conv_bias_relu_vec4_oc8_pair_batch2_matches_cpu() {
+    check_batch(
+        Conv2xFusedSpec {
+            cout: 8,
+            cin: 8,
+            h: 32,
+            w: 32,
+        },
+        5,
+        2,
     );
 }

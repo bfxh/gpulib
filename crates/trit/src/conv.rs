@@ -12,9 +12,11 @@
 //! - `lower_ptx_tiled_vec4_oc8`：8 个输出通道、512 线程的备选版；小尺寸略快，
 //!   512 以上因占用率下降慢 8%–20%，默认不用；
 //! - `lower_ptx_tiled_vec4_oc8_pair`：8 个输出通道、256 线程、每线程 2 个 oc；
-//!   输入条带复用给两个 oc，1024×1024 上比 vec4 再快 **1.22×**。
+//!   输入条带复用给两个 oc，1024×1024 上比 vec4 再快 **1.20×**；
+//! - `lower_ptx_tiled_vec4_oc8_pair_batch`：在 pair 基础上按 batch-major 展开，
+//!   grid z = `batch * cout/8`；batch=2 每图比单图快 1.14×（512）/1.05×（1024）。
 //!
-//! 还没有做 batch 维度、更宽的向量 load 或 Tensor Core。
+//! 还没有做更宽的向量 load 或 Tensor Core。
 //!
 //! 权重布局与 `kernels/conv_tiled.wgsl` 一致：
 //! - `wgt` 是 packed i8，每 4 个权重一个 u32；
@@ -353,6 +355,19 @@ DONE:\n\
         self.lower_ptx_tiled_vec4_impl(entry, 8, 256, 2)
     }
 
+    /// 带 batch 的 8 oc/block、每线程 2 个 oc 版本。输入输出按 batch-major
+    /// 排列；grid 的 z 维为 `batch * cout/8`，workgroup 仍是 256。
+    pub fn lower_ptx_tiled_vec4_oc8_pair_batch(
+        &self,
+        entry: &str,
+        batch: usize,
+    ) -> Result<String> {
+        if batch == 0 {
+            return Err(Error::Invalid("batch 必须大于 0".into()));
+        }
+        self.lower_ptx_tiled_vec4_impl(entry, 8, 256, 2)
+    }
+
     fn lower_ptx_tiled_vec4_impl(
         &self,
         entry: &str,
@@ -387,6 +402,9 @@ DONE:\n\
         let cin9 = self.cin * 9;
         let total_in = self.cin * TILE_IN;
         let total_w = oc_per_block * cin9;
+        let oc_groups = self.cout / oc_per_block;
+        let in_batch_stride = self.cin * ih * iw;
+        let out_batch_stride = self.cout * self.h * self.w;
         let shared_in_bytes = total_in * 4;
         let shared_w_bytes = total_w * 4;
         if shared_in_bytes + shared_w_bytes > 48 * 1024 {
@@ -424,6 +442,7 @@ V_LOAD_IN:\n\
     mul.lo.s32 %sTmp, %sGY, {iw};\n\
     add.s32 %sIdx, %sIdx, %sTmp;\n\
     add.s32 %sIdx, %sIdx, %sGX;\n\
+    add.s32 %sIdx, %sIdx, %sInBatch;\n\
     mov.u32 %rIdx, %sIdx;\n\
     mul.wide.u32 %rdOff, %rIdx, 4;\n\
     add.u64 %rdTmp, %rd1, %rdOff;\n\
@@ -465,7 +484,7 @@ V_LOAD_W:\n\
     div.u32 %rWordOff, %rK, 4;\n\
     rem.u32 %rShiftN, %rK, 4;\n\
     shl.b32 %rShift, %rShiftN, 3;\n\
-    mov.u32 %rOc, %ctaid.z;\n\
+    mov.u32 %rOc, %rOcBlock;\n\
     mul.lo.u32 %rOc, %rOc, {oc_per_block};\n\
     add.u32 %rOc, %rOc, %rOcLocal;\n\
     mul.lo.u32 %rWordIdx, %rOc, {words};\n\
@@ -604,8 +623,9 @@ V_LOAD_W_END:\n",
     .reg .pred %p1;\n\
     .reg .u32 %rI, %rC, %rR, %rCC, %rRem, %rTmp, %rIdx, %rWordOff, %rShiftN, %rShift,\n\
         %rWordIdx, %rWord, %rOc, %rOcLocal, %rOcGroup, %rOcBase, %rOc0, %rOc1, %rK, %rOy0, %rOx0, %rPy,\n\
-        %rPx0, %rY, %rX0, %rOutBase, %rOut0, %rOut1, %rR0, %rR1, %rR2, %rCBase;\n\
-    .reg .s32 %sC, %sR, %sCC, %sGY, %sGX, %sIdx, %sTmp, %sBy, %sBx, %sW;\n\
+        %rPx0, %rY, %rX0, %rOutBase, %rOut0, %rOut1, %rR0, %rR1, %rR2, %rCBase,\n\
+        %rZ, %rBatch, %rOcBlock, %rOutBatch;\n\
+    .reg .s32 %sC, %sR, %sCC, %sGY, %sGX, %sIdx, %sTmp, %sBy, %sBx, %sW, %sInBatch;\n\
     .reg .u64 %rd1, %rd2, %rd3, %rd4, %rd5, %rd6, %rd7, %rdSIn, %rdSW, %rdOff, %rdTmp;\n\
     .reg .f32 %fV, %fW0, %fW1, %fT0, %fT1, %fT2, %fT3, %fT4, %fT5, %fT6, %fT7,\n\
         %fScale0, %fScale1, %fBias0, %fBias1, %fGa0, %fGa1, %fGb0, %fGb1,\n\
@@ -622,6 +642,12 @@ V_LOAD_W_END:\n",
     ld.param.u64 %rd7, [out];\n\
     mov.u64 %rdSIn, s_in;\n\
     mov.u64 %rdSW, s_w;\n\
+    mov.u32 %rZ, %ctaid.z;\n\
+    div.u32 %rBatch, %rZ, {oc_groups};\n\
+    rem.u32 %rOcBlock, %rZ, {oc_groups};\n\
+    mul.lo.u32 %rTmp, %rBatch, {in_batch_stride};\n\
+    cvt.s32.u32 %sInBatch, %rTmp;\n\
+    mul.lo.u32 %rOutBatch, %rBatch, {out_batch_stride};\n\
     mov.u32 %rOy0, %ctaid.y;\n\
     shl.b32 %rOy0, %rOy0, 4;\n\
     mov.u32 %rOx0, %ctaid.x;\n\
@@ -649,7 +675,7 @@ V_LOAD_W_END:\n",
     bar.sync 0;\n\n\
     mov.u32 %rOcGroup, %tid.x;\n\
     shr.u32 %rOcGroup, %rOcGroup, 6;\n\
-    mov.u32 %rTmp, %ctaid.z;\n\
+    mov.u32 %rTmp, %rOcBlock;\n\
     mul.lo.u32 %rTmp, %rTmp, {oc_per_block};\n\
     mul.lo.u32 %rOcBase, %rOcGroup, {oc_per_thread};\n\
     add.u32 %rOcBase, %rTmp, %rOcBase;\n\
@@ -670,6 +696,7 @@ V_LOAD_W_END:\n",
     add.u32 %rX0, %rX0, %rOx0;\n\
     mul.lo.u32 %rTmp, %rY, {w};\n\
     add.u32 %rOutBase, %rTmp, %rX0;\n\
+    add.u32 %rOutBase, %rOutBase, %rOutBatch;\n\
     mul.lo.u32 %rOut0, %rOc0, {out_plane};\n\
     add.u32 %rOut0, %rOut0, %rOutBase;\n\
     mul.lo.u32 %rOut1, %rOc1, {out_plane};\n\
@@ -689,6 +716,9 @@ DONE:\n\
             w = self.w,
             oc_per_block = oc_per_block,
             oc_per_thread = oc_per_thread,
+            oc_groups = oc_groups,
+            in_batch_stride = in_batch_stride,
+            out_batch_stride = out_batch_stride,
         );
         Ok(ptx)
     }
