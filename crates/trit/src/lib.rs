@@ -2,16 +2,18 @@
 //!
 //! 目标不是完整编译器，而是先把“三值”从手写 kernel 提升成一个一等类型：
 //! `TritTensor` 负责位平面打包，`dot_cpu` 是参考，`dot_gpu` 复用现有
-//! `kernels/trit_dot.spv`。后续再把 `trit_gemv` / `trit_gemm` 接进来。
+//! `kernels/trit_dot.spv`；`gemv` 已有 CUDA PTX lowering，`trit_gemm` 后续再接。
 //!
 //! `fusion` 模块是最小元素级融合 IR：`Add/Sub/Mul/Relu` 表达式树 →
 //! 一个 CUDA PTX kernel（可选 q8 输出）。`conv` 模块把 2x 上采样 3×3 conv +
 //! bias/affine/ReLU 的 epilogue 放进同一份 PTX：naive 版一线程一输出，tiled 版用
 //! 16×16 tile + shared memory 复用输入，vec4 版一个 block 处理 4 个 oc、每线程
-//! 4 个连续像素。性能版仍需进一步向量化 / 多输出，不是完整 Trit 编译器。
+//! 4 个连续像素。`gemv` 模块把三值矩阵乘向量 lowering 成 warp-per-row 的 PTX，
+//! 点积走四次 `popc`。性能版仍需进一步向量化 / 多输出，不是完整 Trit 编译器。
 
 pub mod conv;
 pub mod fusion;
+pub mod gemv;
 
 use gpulib_core::{BindingKind, Buffer, Device, Error, Kernel, KernelSource, Result};
 

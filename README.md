@@ -139,7 +139,7 @@ NVIDIA = PTX，AMD = HIP C++/HSACO，Metal = MSL，昇腾 = AscendC）。wgpu �
 
 `BindingKind::Storage` / `Uniform` 两种绑定。
 
-## Trit 元素级融合（原型）
+## Trit 融合与 kernel（原型）
 
 `crates/trit/src/fusion.rs` 是最小融合 IR：把 `Add/Sub/Mul/Relu` 表达式树 lowering
 成一个 CUDA PTX kernel，减少 launch 和中间 buffer。
@@ -157,6 +157,14 @@ let ptx = expr.lower_ptx("fused_add3", 3)?;
 验收：`cargo test -p gpulib-trit --test fusion_cuda`（4096 元素 CPU 对照）。
 `lower_ptx_q8` 生成 q8 输出（`clamp(round(x/scale)+zp, -128, 127)`），
 `cargo test -p gpulib-trit --test fusion_q8_cuda` 对照 i8 结果。
+
+`crates/trit/src/gemv.rs` 是三值 GEMV：W/x 都是 pos/neg 双位平面，一个 warp
+处理一行，lane 按 32 步长遍历 words，四次 `popc` 算点积，`shfl.sync.down`
+归约后由 lane0 写 `i32`。`m` / `words` 走 params buffer，不烧进 PTX；
+`cargo test -p gpulib-trit --test gemv_cuda` 用 67×4096 做 CPU 精确对照。
+`cargo run --release -p gpulib-trit --example bench_gemv` 量 launch 开销：
+1024/4096 行约 6.8/8.2 µs，16384 行 14.6 µs；小 shape 完全被 launch 盖住，
+这不是 GEMM 级吞吐。
 
 `crates/trit/src/conv.rs` 是 conv epilogue 原型：2x 上采样 3×3、packed i8 权重、
 `max((acc*scale+bias)*ga+gb, 0)` 全部在一个 PTX kernel 里。
@@ -183,7 +191,7 @@ naive/tiled/vec4/oc8/pair；1024×1024 cout=8 cin=16 上 pair 比 tiled 快 **3.
 
 | 硬件 | crate | kernel | 状态 |
 |---|---|---|---|
-| NVIDIA | `gpulib-cuda` | PTX（CUDA driver JIT） | **真实可用**：vector_add 正确；Graph 1000 节点 **7.20×**；fused add3 大 n **1.36×**；双 stream 2.00×；Trit IR 生成 add3 / q8 / conv+bias+ReLU 均有 CPU 对照 |
+| NVIDIA | `gpulib-cuda` | PTX（CUDA driver JIT） | **真实可用**：vector_add 正确；Graph 1000 节点 **7.20×**；fused add3 大 n **1.36×**；双 stream 2.00×；Trit IR 生成 add3 / q8 / conv+bias+ReLU / 三值 GEMV 均有 CPU 对照 |
 | AMD | `gpulib-hip` | HIP C++ / HSACO | 骨架，等 AMD/ROCm 真机 |
 | 华为昇腾 | `gpulib-cann` | AscendC / `.om` | 骨架，等昇腾真机 |
 | Apple | `gpulib-metal` | MSL | 骨架，等 Apple 真机 |

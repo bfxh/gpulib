@@ -608,6 +608,30 @@ let ptx = e.lower_ptx("fused_add3", 3)?;
 q8 输出走 `lower_ptx_q8`（`cvt.rni.s32.f32` + clamp + `st.global.s8`），
 `tests/fusion_q8_cuda.rs` 1024 个 i8 与 CPU 对照通过。
 
+### 三值 GEMV PTX
+
+`crates/trit/src/gemv.rs` 把 `y[m] = Σ W[m][k] * x[k]` lowering 成 CUDA PTX。
+W 和 x 都是 pos/neg 双位平面，点积退化成四次 `popc`；一个 warp 处理一行，
+lane 按 32 步长遍历 words，`shfl.sync.down` 归约，lane0 写 `i32`。
+binding 顺序 `wpos, wneg, xpos, xneg, params, y`，共 6 个 storage；`m` / `words`
+由 params buffer 传入，grid 为 `ceil(m/8)` 个 block、每 block 256 线程。
+
+`tests/gemv_cuda.rs` 用 67×4096 做 CPU 精确对照（67 不是 8 的倍数，最后
+一 warp 的越界行会被 `row >= m` 挡掉）。
+
+GPU 空闲、每档 100 次 launch + 一次 sync、取 3 组最好值：
+
+| M×K | µs/launch | words/s |
+|---|---:|---:|
+| 256×4096 | 6.9 | 4.74 G/s |
+| 1024×4096 | 6.8 | 19.18 G/s |
+| 4096×4096 | 8.2 | 64.10 G/s |
+| 16384×4096 | 14.6 | 143.93 G/s |
+
+1024/4096 行仍被 6.8–8.2 µs 的 launch 开销盖住；16384 行、权重 16 MB
+时才看到计算开始主导。这是 warp-per-row 原型，没有 tiling、bias/scale、
+多行 per block；不能当 GEMM 性能结论。
+
 ### conv + bias + ReLU PTX
 
 `crates/trit/src/conv.rs` 生成 2x 上采样 3×3 conv 的 PTX，权重按
