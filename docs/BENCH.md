@@ -632,6 +632,32 @@ GPU 空闲、每档 100 次 launch + 一次 sync、取 3 组最好值：
 时才看到计算开始主导。这是 warp-per-row 原型，没有 tiling、bias/scale、
 多行 per block；不能当 GEMM 性能结论。
 
+### 三值 GEMM PTX
+
+`crates/trit/src/gemm.rs` 把 `Y[m][n] = Σ W[m][k] * X[k][n]` lowering 成
+CUDA PTX。W 行主序、X 列主序，均按 32-trit pos/neg 双位平面打包；一个 block
+覆盖 16×16 个输出，`tid.x` 是列、`tid.y` 是行，每个线程循环 words 独立算
+一个输出，点积仍是四次 `popc`。binding 顺序
+`wpos, wneg, xpos, xneg, params, y`，共 6 个 storage；`m/n/words` 走 params
+buffer，grid 为 `ceil(n/16) × ceil(m/16)`，workgroup `[16,16,1]`。
+
+`tests/gemm_cuda.rs` 用 33×27×128 做 CPU 精确对照：m/n 都不是 16 的倍数，
+能覆盖右/下边界 tile；k=128 让每个线程走 4 个 word。输出是 `i32`，没有
+bias/scale/ReLU epilogue。
+
+GPU 空闲、3 组取最好值（256/512 各 50 次，1024 各 20 次）：
+
+| M×N×K | ms/launch | 逻辑 GMAC/s |
+|---|---:|---:|
+| 256×256×4096 | 0.113–0.124 | 2.17–2.38 T/s |
+| 512×512×4096 | 0.416–0.459 | 2.34–2.58 T/s |
+| 1024×1024×4096 | 1.596–1.773 | 2.42–2.69 T/s |
+
+这是线程一输出、无 shared tile 的 GEMM 第一版；W 行被同一 block 的 16 个
+列线程复用，X 列被 16 个行线程复用，靠 L1/L2 命中，没有做块内显式
+shared memory。规模翻倍时时间近似线性，1024 方阵约 1.6–1.8 ms；它不是
+cuBLAS 级性能结论，后续再叠 shared tile、每线程多输出和 epilogue。
+
 ### conv + bias + ReLU PTX
 
 `crates/trit/src/conv.rs` 生成 2x 上采样 3×3 conv 的 PTX，权重按

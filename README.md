@@ -166,6 +166,13 @@ let ptx = expr.lower_ptx("fused_add3", 3)?;
 1024/4096 行约 6.8/8.2 µs，16384 行 14.6 µs；小 shape 完全被 launch 盖住，
 这不是 GEMM 级吞吐。
 
+`crates/trit/src/gemm.rs` 是三值 GEMM：W 行主序、X 列主序，均按 pos/neg
+双位平面打包；16×16 输出 tile、线程一输出，一个线程循环 words 做四次 `popc`。
+`m/n/words` 走 params buffer；`cargo test -p gpulib-trit --test gemm_cuda`
+用 33×27×128（非 16 倍数边界）做 CPU 精确对照。
+`bench_gemm` 在 256/512/1024 方阵、K=4096 上约 0.113/0.416/1.60 ms，
+逻辑 2.4–2.7 TMAC/s 量级；没有 shared tile 和 epilogue，不是高性能 GEMM。
+
 `crates/trit/src/conv.rs` 是 conv epilogue 原型：2x 上采样 3×3、packed i8 权重、
 `max((acc*scale+bias)*ga+gb, 0)` 全部在一个 PTX kernel 里。
 `lower_ptx` 是一线程一输出像素的 naive 版；`lower_ptx_tiled` 用 16×16 输出 tile，
@@ -191,7 +198,7 @@ naive/tiled/vec4/oc8/pair；1024×1024 cout=8 cin=16 上 pair 比 tiled 快 **3.
 
 | 硬件 | crate | kernel | 状态 |
 |---|---|---|---|
-| NVIDIA | `gpulib-cuda` | PTX（CUDA driver JIT） | **真实可用**：vector_add 正确；Graph 1000 节点 **7.20×**；fused add3 大 n **1.36×**；双 stream 2.00×；Trit IR 生成 add3 / q8 / conv+bias+ReLU / 三值 GEMV 均有 CPU 对照 |
+| NVIDIA | `gpulib-cuda` | PTX（CUDA driver JIT） | **真实可用**：vector_add 正确；Graph 1000 节点 **7.20×**；fused add3 大 n **1.36×**；双 stream 2.00×；Trit IR 生成 add3 / q8 / conv+bias+ReLU / 三值 GEMV+GEMM 均有 CPU 对照 |
 | AMD | `gpulib-hip` | HIP C++ / HSACO | 骨架，等 AMD/ROCm 真机 |
 | 华为昇腾 | `gpulib-cann` | AscendC / `.om` | 骨架，等昇腾真机 |
 | Apple | `gpulib-metal` | MSL | 骨架，等 Apple 真机 |
