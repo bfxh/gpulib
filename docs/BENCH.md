@@ -652,6 +652,33 @@ batch=2 时按每张图归一化：
 batch 版的价值主要是摊薄提交/启动开销；512 上每图 1.14×，1024 上计算量更大，
 收益回落到 1.05×，不是算法级加速。
 
+### 两层 conv 链：中间激活常驻显存
+
+`examples/bench_conv_chain.rs` 把两个 pair kernel 串起来：L1 是 `16→8` 通道、
+64×64 输入 → 128×128 输出；L1 的输出恰好是 L2 的输入，L2 是 `8→8` 通道、
+128×128 → 256×256。L1 的输出 buffer 直接作为 L2 的输入 binding，不经过 CPU。
+
+对照三种执行方式：
+
+1. **resident**：L1 + L2 连续提交，只在最后 `sync` 一次；
+2. **two_sync**：每层后各 `sync` 一次，但不下载/上传；
+3. **roundtrip**：每层后 `sync`，把 L1 输出 download 再 upload 回显存，再跑 L2。
+
+GPU 空闲、21 次中位数：
+
+| 方式 | 时间 | 相对 resident |
+|---|---:|---:|
+| resident | **0.036 ms** | 1.00× |
+| two_sync | 0.047 ms | 1.3× |
+| roundtrip | 0.281 ms | **7.8×** |
+
+两次 `sync` 只贵约 11 µs；真正贵的是 0.5 MB 中间激活的 download/upload
+（约 0.28 ms，PCIe 延迟主导，不是带宽）。所以“层间不回读 CPU”本身就是
+一个数量级的东西；这个例子只验证链式 kernel 与 binding 复用，不是完整网络。
+
+`tests/conv_chain_cuda.rs` 用 8→8 通道、32×32 → 64×64 的两层小链做 CPU 对照，
+确认 L1 输出直接喂 L2 的 binding 顺序和 batch=1 布局正确。
+
 vec4 的输入复用不是理论账：4 个连续输出在同一个 `c/ky` 下只需要 4 个输入
 元素（之前是 12 次 scalar `ld.shared`），代码用两次 `ld.shared.v2.f32` 装进
 `%fI0..3`，12 次 FMA 全部复用这四个寄存器；输出再用一条 `st.global.v4.f32`

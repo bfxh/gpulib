@@ -172,6 +172,9 @@ let ptx = expr.lower_ptx("fused_add3", 3)?;
 `lower_ptx_tiled_vec4_oc8_pair_batch` 支持 batch-major 输入输出，grid z 为
 `batch * cout/8`；batch=2 时每图比单图快 1.14×（512）/1.05×（1024），
 主要收益是摊薄提交/启动开销。
+`examples/bench_conv_chain.rs` 把两层 pair kernel 串起来，L1 输出直接作为 L2 输入：
+resident 0.036 ms、每层 sync 0.047 ms、CPU roundtrip 0.281 ms，
+**不回读中间激活比 roundtrip 快 7.8×**；`tests/conv_chain_cuda.rs` 做两层 CPU 对照。
 `cargo test -p gpulib-trit --test conv_fusion_cuda` 做 CPU 对照；
 `cargo run --release -p gpulib-trit --example bench_conv_tiled [边长]` 对照
 naive/tiled/vec4/oc8/pair；1024×1024 cout=8 cin=16 上 pair 比 tiled 快 **3.59×**。
