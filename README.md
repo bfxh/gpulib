@@ -173,6 +173,9 @@ let ptx = expr.lower_ptx("fused_add3", 3)?;
 `lower_ptx_shared` 再按 32-word 分块，W 的 16 行和 X 的 16 列先协作搬进
 shared（行跨度 33 word，避免 X 列线程 bank 冲突），要求 `k%1024==0`；
 `gemm_cuda` 同时覆盖 global 和 shared 两条路径。
+`lower_ptx_epilogue` 把 i32 累加结果转成
+`max(acc * scale[row] + bias[row], 0)` 的 f32 输出，binding 增加到 8 个；
+`gemm_epilogue_cuda` 用 33×27×128 做 CPU 对照。
 `bench_gemm` 的 global 版在 256/512/1024 方阵、K=4096 上约
 0.113/0.416/1.60 ms，逻辑 2.4–2.7 TMAC/s 量级；shared 版正确性已过，
 性能基准受当前外部 GPU 占用影响，暂不写绝对值。

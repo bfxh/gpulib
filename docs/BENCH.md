@@ -674,6 +674,16 @@ global/shared 的比值在 2.6–7.9× 之间跳动，不能当可信性能数�
 shared 版的绝对/相对时间等 GPU 空闲后补测。当前只确认：
 shared 路径正确、K 分块累加不丢 chunk、shared 大小固定 8448 B。
 
+#### f32 epilogue
+
+`TritGemmSpec::lower_ptx_epilogue` 在 global GEMM 后接
+`y = max(acc * scale[row] + bias[row], 0)`：`scale` / `bias` 各是长度 m 的
+f32 数组，输出从 i32 变为 f32；binding 顺序为
+`wpos, wneg, xpos, xneg, params, scale, bias, y`，共 8 个 storage。
+`tests/gemm_epilogue_cuda.rs` 用 33×27×128 做 CPU 对照，已通过。
+epilogue 只增加一次 per-row scale/bias load 和末尾三条浮点指令，当前没有
+单独基准；shared + epilogue 还没合并。
+
 ### conv + bias + ReLU PTX
 
 `crates/trit/src/conv.rs` 生成 2x 上采样 3×3 conv 的 PTX，权重按

@@ -175,6 +175,145 @@ L_done:
         ))
     }
 
+    /// f32 epilogue 版：在线程一输出的 global 版上，把 i32 累加结果转成
+    /// `y = max(acc * scale[row] + bias[row], 0)`。binding 顺序为
+    /// `wpos, wneg, xpos, xneg, params, scale, bias, y`，输出 buffer 是 f32。
+    ///
+    /// `scale` / `bias` 各是长度为 m 的 f32 数组；workgroup 和 grid 与
+    /// `lower_ptx` 相同。
+    pub fn lower_ptx_epilogue(&self, entry: &str) -> Result<String> {
+        self.validate()?;
+        if !valid_ident(entry) {
+            return Err(Error::Invalid(format!(
+                "PTX entry 名非法：{entry}（只允许字母/数字/下划线）"
+            )));
+        }
+
+        Ok(format!(
+            r#".version 8.0
+.target sm_80
+.address_size 64
+
+.visible .entry {entry}(
+    .param .u64 wpos,
+    .param .u64 wneg,
+    .param .u64 xpos,
+    .param .u64 xneg,
+    .param .u64 params,
+    .param .u64 scale,
+    .param .u64 bias,
+    .param .u64 y
+)
+{{
+    .reg .u32 %r<18>;
+    .reg .u64 %rd<12>;
+    .reg .pred %p<5>;
+    .reg .s32 %s<8>;
+    .reg .f32 %f<5>;
+
+    ld.param.u64 %rd1, [wpos];
+    ld.param.u64 %rd2, [wneg];
+    ld.param.u64 %rd3, [xpos];
+    ld.param.u64 %rd4, [xneg];
+    ld.param.u64 %rd5, [params];
+    ld.param.u64 %rd6, [scale];
+    ld.param.u64 %rd7, [bias];
+    ld.param.u64 %rd8, [y];
+
+    ld.global.u32 %r1, [%rd5];
+    ld.global.u32 %r2, [%rd5+4];
+    ld.global.u32 %r3, [%rd5+8];
+
+    mov.u32 %r4, %ctaid.x;
+    shl.b32 %r5, %r4, 4;
+    mov.u32 %r6, %tid.x;
+    add.u32 %r7, %r5, %r6;
+
+    mov.u32 %r8, %ctaid.y;
+    shl.b32 %r9, %r8, 4;
+    mov.u32 %r10, %tid.y;
+    add.u32 %r11, %r9, %r10;
+
+    setp.ge.u32 %p1, %r7, %r2;
+    setp.ge.u32 %p2, %r11, %r1;
+    @%p1 bra L_done;
+    @%p2 bra L_done;
+
+    mul.wide.u32 %rd9, %r11, 4;
+    add.u64 %rd10, %rd6, %rd9;
+    ld.global.f32 %f1, [%rd10];
+    add.u64 %rd10, %rd7, %rd9;
+    ld.global.f32 %f2, [%rd10];
+
+    mov.u64 %rd11, %rd8;
+
+    mul.wide.u32 %rd7, %r11, %r3;
+    shl.b64 %rd7, %rd7, 2;
+    mul.wide.u32 %rd8, %r7, %r3;
+    shl.b64 %rd8, %rd8, 2;
+
+    mov.s32 %s1, 0;
+    mov.u32 %r12, 0;
+
+L_loop:
+    setp.ge.u32 %p4, %r12, %r3;
+    @%p4 bra L_store;
+
+    mul.wide.u32 %rd9, %r12, 4;
+
+    add.u64 %rd10, %rd1, %rd7;
+    add.u64 %rd10, %rd10, %rd9;
+    ld.global.u32 %r13, [%rd10];
+
+    add.u64 %rd10, %rd2, %rd7;
+    add.u64 %rd10, %rd10, %rd9;
+    ld.global.u32 %r14, [%rd10];
+
+    add.u64 %rd10, %rd3, %rd8;
+    add.u64 %rd10, %rd10, %rd9;
+    ld.global.u32 %r15, [%rd10];
+
+    add.u64 %rd10, %rd4, %rd8;
+    add.u64 %rd10, %rd10, %rd9;
+    ld.global.u32 %r16, [%rd10];
+
+    and.b32 %r17, %r13, %r15;
+    popc.b32 %s2, %r17;
+    and.b32 %r17, %r14, %r16;
+    popc.b32 %s3, %r17;
+    and.b32 %r17, %r13, %r16;
+    popc.b32 %s4, %r17;
+    and.b32 %r17, %r14, %r15;
+    popc.b32 %s5, %r17;
+
+    add.s32 %s1, %s1, %s2;
+    add.s32 %s1, %s1, %s3;
+    sub.s32 %s1, %s1, %s4;
+    sub.s32 %s1, %s1, %s5;
+
+    add.u32 %r12, %r12, 1;
+    bra L_loop;
+
+L_store:
+    mul.wide.u32 %rd9, %r11, %r2;
+    cvt.u64.u32 %rd10, %r7;
+    add.u64 %rd9, %rd9, %rd10;
+    shl.b64 %rd9, %rd9, 2;
+    add.u64 %rd10, %rd11, %rd9;
+
+    cvt.rn.f32.s32 %f3, %s1;
+    mul.f32 %f4, %f3, %f1;
+    add.f32 %f4, %f4, %f2;
+    max.f32 %f4, %f4, 0f00000000;
+    st.global.f32 [%rd10], %f4;
+
+L_done:
+    ret;
+}}
+"#
+        ))
+    }
+
     /// shared-memory tile 版：block 仍覆盖 16×16 输出，按 32 个 word（1024 trit）
     /// 分块。W 的 16 行和 X 的 16 列先协作搬进 shared，再在块内算，减少每线程
     /// 对 W/X 的全局读。shared 布局行跨度 33 word，避免 X 列线程落在同一 bank。
