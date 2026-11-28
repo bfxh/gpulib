@@ -1,0 +1,43 @@
+.version 8.0
+.target sm_80
+.address_size 64
+
+.visible .entry vector_add(
+    .param .u64 a,
+    .param .u64 b,
+    .param .u64 c,
+    .param .u64 nptr
+)
+{
+    .reg .pred %p1;
+    .reg .u32 %r1, %r2, %r3, %r4, %r5;
+    .reg .u64 %rd1, %rd2, %rd3, %rd4, %rd5, %rd6, %rd7, %rd8;
+    .reg .f32 %f1, %f2, %f3;
+
+    ld.param.u64 %rd1, [a];
+    ld.param.u64 %rd2, [b];
+    ld.param.u64 %rd3, [c];
+    ld.param.u64 %rd8, [nptr];
+    ld.global.u32 %r1, [%rd8];
+
+    mov.u32 %r2, %ctaid.x;
+    mov.u32 %r3, %ntid.x;
+    mov.u32 %r4, %tid.x;
+    mad.lo.u32 %r5, %r2, %r3, %r4;
+
+    setp.ge.u32 %p1, %r5, %r1;
+    @%p1 bra DONE;
+
+    mul.wide.u32 %rd4, %r5, 4;
+    add.u64 %rd5, %rd1, %rd4;
+    add.u64 %rd6, %rd2, %rd4;
+    add.u64 %rd7, %rd3, %rd4;
+
+    ld.global.f32 %f1, [%rd5];
+    ld.global.f32 %f2, [%rd6];
+    add.f32 %f3, %f1, %f2;
+    st.global.f32 [%rd7], %f3;
+
+DONE:
+    ret;
+}

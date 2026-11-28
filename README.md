@@ -2,8 +2,9 @@
 
 自研的跨平台 GPU **计算**库——替代 wgpu 的探索。compute-only，薄抽象层 + 多原生后端。
 
-> 目前只实现了 Vulkan 后端（Windows / Linux 全厂商）。Metal（macOS）与 CANN（昇腾）
-> 留了接口，尚未实现。详见文末「后续路线」。
+> 目前：Vulkan 可用；**NVIDIA CUDA 真后端已落地**（CUDA driver API + PTX + stream/event，
+> 双 CUDA stream 实测 2.00×）；Metal / CANN / HIP 是独立骨架。后端矩阵见
+> [`docs/BACKENDS.md`](docs/BACKENDS.md)。
 
 ## 三进制：核心结果
 
@@ -51,8 +52,27 @@ gpulib **6777 GFLOPS** vs wgpu **6090 GFLOPS**（同张 4060 Ti）。
 ```bash
 cd /d/KF/gpulib
 
-# 全部验收：集成测试 71 项，约 6 秒（需要可用的 Vulkan 驱动）
+# Vulkan 集成测试 63 项（`scripts/conformance.ps1` / `conformance.sh`）
 cargo test -q --release -p gpulib-vulkan
+
+# CUDA 后端：PTX vector_add 正确性 + Graph + 双 stream 重叠 + 启动延迟
+cargo test -q --release -p gpulib-cuda --test vector_add
+cargo test -q --release -p gpulib-cuda --test graph
+cargo run --release -p gpulib-cuda --example bench_cuda_stream_overlap
+cargo run --release -p gpulib-cuda --example bench_cuda_graph
+cargo run --release -p gpulib-cuda --example bench_cuda_graph_chain
+cargo run --release -p gpulib-cuda --example bench_cuda_fusion
+cargo run --release -p gpulib-cuda --example bench_launch_latency
+
+# Trit 融合 IR -> CUDA PTX
+cargo test -p gpulib-trit --test fusion_cuda
+cargo test -p gpulib-trit --test fusion_q8_cuda
+cargo test -p gpulib-trit --test conv_fusion_cuda
+cargo run --release -p gpulib-trit --example bench_ir_fusion
+pwsh scripts/conformance-trit.ps1
+
+# 当前设备能力（Caps）
+cargo run --release -p gpulib-vulkan --example inspect
 
 # 真实负载：driftnet 的三值全连接层（CPU 参考对照）
 cargo run --release -p gpulib-vulkan --example fc
@@ -83,17 +103,19 @@ cargo run --release -p gpulib-vulkan --example bench_conv_quant  # 端到端：�
 +------------------------------------------------------+
 |  examples/：验收与基准（每个 kernel 都有 CPU 参考对照）   |
 +------------------------------------------------------+
-|  kernels/：*.wgsl + 预编译 *.spv（naga 只在生成阶段用）  |
+|  kernels/：*.wgsl + *.spv + *.ptx（按后端分开，不翻译）  |
 +------------------------------------------------------+
-|  crates/core：Device / Buffer / Kernel / Pipeline      |
+|  crates/core：Device / Stream / Event / Buffer / Caps  |
 |               （trait 定义，仅依赖 bytemuck + thiserror）|
 +------------------------------------------------------+
-|  crates/backend-vulkan：ash 0.38 实现                   |
+|  backend-vulkan  | backend-cuda | backend-hip         |
+|  backend-cann    | backend-metal                         |
 +------------------------------------------------------+
 ```
 
 **关键取舍：不做跨后端着色器翻译。** 每个后端写自己的 kernel（Vulkan = WGSL → SPIR-V，
-Metal = MSL，昇腾 = AscendC）。wgpu 的 naga 跨编译路线是它最重、特性最受限的根源。
+NVIDIA = PTX，AMD = HIP C++/HSACO，Metal = MSL，昇腾 = AscendC）。wgpu 的 naga
+跨编译路线是它最重、特性最受限的根源。
 
 ## 库 API
 
@@ -101,10 +123,13 @@ Metal = MSL，昇腾 = AscendC）。wgpu 的 naga 跨编译路线是它最重、
 
 | 方法 | 说明 |
 |---|---|
+| `caps() -> Caps` | 当前已启用的能力（设备/队列/push constant/coopmat…） |
+| `create_stream() -> Box<dyn Stream>` | 独立命令流；`Stream::dispatch/submit/wait/sync`，轮询 1–2 个 compute queue |
 | `create_buffer(len)` / `destroy_buffer(buf)` | 显式生命周期（常驻语义，不会自动回收） |
 | `upload(buf, &[u8])` / `upload_many(&[(buf, &[u8])])` | 单条 / 批量上传（批量合并成一次提交） |
 | `download(buf) -> Vec<u8>` | 回读（多线程 memcpy） |
-| `compile(&Kernel) -> PipelineId` | 编译内核（按 `bindings` 类型建 descriptor layout） |
+| `compile(&Kernel) -> PipelineId` | 编译内核（按 `bindings` 类型建 descriptor layout；同 kernel 复用） |
+| `destroy_pipeline(id)` | 显式释放 pipeline / layout（长跑按 shape 编译时用） |
 | `dispatch(pipeline, &[buffers], groups)` | 累积命令（`sync` 时统一提交） |
 | `sync()` | 提交并等待 |
 | **`download_q8(buf, scale) -> Vec<i8>`** | **内置量化：回读量 1/4，-87% 回读时间** |
@@ -112,6 +137,45 @@ Metal = MSL，昇腾 = AscendC）。wgpu 的 naga 跨编译路线是它最重、
 | `upload_q8(buf, &[i8], scale)` | 对称接口（当前实现有负结果，见下） |
 
 `BindingKind::Storage` / `Uniform` 两种绑定。
+
+## Trit 元素级融合（原型）
+
+`crates/trit/src/fusion.rs` 是最小融合 IR：把 `Add/Sub/Mul/Relu` 表达式树 lowering
+成一个 CUDA PTX kernel，减少 launch 和中间 buffer。
+
+```rust
+use gpulib_trit::fusion::ElementwiseExpr;
+
+let expr = ElementwiseExpr::add(
+    ElementwiseExpr::add(ElementwiseExpr::Input(0), ElementwiseExpr::Input(1)),
+    ElementwiseExpr::Input(2),
+);
+let ptx = expr.lower_ptx("fused_add3", 3)?;
+```
+
+验收：`cargo test -p gpulib-trit --test fusion_cuda`（4096 元素 CPU 对照）。
+`lower_ptx_q8` 生成 q8 输出（`clamp(round(x/scale)+zp, -128, 127)`），
+`cargo test -p gpulib-trit --test fusion_q8_cuda` 对照 i8 结果。
+
+`crates/trit/src/conv.rs` 是 conv epilogue 原型：2x 上采样 3×3、packed i8 权重、
+`max((acc*scale+bias)*ga+gb, 0)` 全部在一个 naive PTX kernel 里；
+`cargo test -p gpulib-trit --test conv_fusion_cuda` 做 CPU 对照。它是正确性内核，
+不是 tiled 性能内核。
+
+## 多后端：每厂商一条独立路径
+
+| 硬件 | crate | kernel | 状态 |
+|---|---|---|---|
+| NVIDIA | `gpulib-cuda` | PTX（CUDA driver JIT） | **真实可用**：vector_add 正确；Graph 1000 节点 **7.20×**；fused add3 大 n **1.36×**；双 stream 2.00×；Trit IR 生成 add3 / q8 / conv+bias+ReLU 均有 CPU 对照 |
+| AMD | `gpulib-hip` | HIP C++ / HSACO | 骨架，等 AMD/ROCm 真机 |
+| 华为昇腾 | `gpulib-cann` | AscendC / `.om` | 骨架，等昇腾真机 |
+| Apple | `gpulib-metal` | MSL | 骨架，等 Apple 真机 |
+| 跨厂商 fallback | `gpulib-vulkan` | SPIR-V | 可用；不做多 queue 性能承诺 |
+
+CUDA 后端不经过 Vulkan：直接 `nvcuda` / `libcuda`，buffer 是 CUDA device memory，
+`Stream` 是 CUDA stream，`Event` 是 CUDA event。AMD/Huawei/Apple 各自是独立 crate，
+不共享 Vulkan 实现，也不假装在没有硬件的机器上通过。完整规则见
+[`docs/BACKENDS.md`](docs/BACKENDS.md)。
 
 ## 能力清单（全部有 CPU 参考对照）
 
@@ -148,16 +212,21 @@ Metal = MSL，昇腾 = AscendC）。wgpu 的 naga 跨编译路线是它最重、
 
 ## 后续路线
 
-1. **Metal 后端**（macOS）——**骨架已就位**：`crates/backend-metal` 是完整的 `Device`
-   trait 实现（全部返回 `Unimplemented`），`src/lib.rs` 顶部有 gpulib → Metal 的逐项
-   映射表和 6 条与 Vulkan 的关键差异（统一内存、无 descriptor set、运行时编译 MSL、
-   无 push constant、`dispatchThreadgroups` 语义、fence 更轻）。接入真机时按表填即可。
-2. **CANN 后端**（华为昇腾）——**骨架已就位**：`crates/backend-cann` 里是完整的
-   `Device` trait 实现（全部返回 `Unimplemented`），`src/lib.rs` 顶部有 gpulib → ACL 的
-   逐项映射表和 4 条与 Vulkan 的关键差异（无运行时着色器编译、UB/L1 内存层级、
-   无 descriptor set、fp16 优先）。接入真机时按表填即可。
-3. **更多 kernel 迁移**——`CONV_TILED` 变体、SWD、上采样
-4. ~~异步 dispatch~~ —— **已完成**：`dispatch` 只累积命令、`sync` 统一提交；
+> API v0.2 草案见 [`docs/API-V0.2-RFC.md`](docs/API-V0.2-RFC.md)；测试统一入口见
+> [`docs/CONFORMANCE.md`](docs/CONFORMANCE.md)。
+
+1. **CUDA 后端已落地**（NVIDIA）：PTX vector_add 正确；Graph 1000 节点 7.20×；
+   fused add3 大 n 1.36×；双 CUDA stream 2.00×；下一步把 `trit_dot` / `gemv` / `gemm` /
+   `conv_tiled` 的 PTX 版本接进来，并把 `KernelSource::Ptx` 接成 Trit IR 的 CUDA lowering 目标。
+2. **AMD HIP 后端**（`crates/backend-hip`）——骨架已就位：`Device` trait 实现全部返回
+   `Unimplemented`，模块文档写了 `hipMalloc` / `hipModuleLoadData` / `hipLaunchKernel` /
+   `hipStreamCreate` 映射，以及 wavefront=64 / LDS / MFMA 与 NVIDIA 的差异。等 AMD/ROCm 真机。
+3. **CANN 后端**（华为昇腾）——骨架已就位：`Device` trait 实现全部返回 `Unimplemented`，
+   模块文档写了 ACL 映射和 AscendC / `.om` 的 AOT 约束。等昇腾真机。
+4. **Metal 后端**（Apple）——骨架已就位：`Device` trait 实现全部返回 `Unimplemented`，
+   模块文档写了统一内存、MSL 运行时编译、`dispatchThreadgroups` 等差异。等 Apple 真机。
+5. **更多 kernel 迁移**——Vulkan 侧 `CONV_TILED` 变体、SWD、上采样；CUDA/其他后端按硬件排。
+6. ~~异步 dispatch~~ —— **已完成**：`dispatch` 只累积命令、`sync` 统一提交；
    多 kernel 场景 **-48.9%**（1.20 → 0.61 ms），见 `docs/BENCH.md`
 
 ## 目录结构
@@ -166,12 +235,23 @@ Metal = MSL，昇腾 = AscendC）。wgpu 的 naga 跨编译路线是它最重、
 gpulib/
 ├── Cargo.toml            workspace
 ├── crates/
-│   ├── core/             Device/Buffer/Kernel/Pipeline trait（18 包依赖）
-│   └── backend-vulkan/   ash 实现 + examples（验收与基准）
-├── kernels/              *.wgsl 源 + *.spv 预编译产物
+│   ├── core/             Device/Stream/Caps/Buffer/Kernel trait
+│   ├── trit/             TritTensor + trit_dot 原型（CPU 参考 / GPU lowering）
+│   ├── backend-vulkan/   ash 实现 + examples（验收与基准/跨厂商 fallback）
+│   ├── backend-cuda/     CUDA driver API + PTX（NVIDIA 真后端）
+│   ├── backend-hip/      HIP / ROCm 骨架（AMD）
+│   ├── backend-cann/     CANN / ACL 骨架（昇腾）
+│   ├── backend-metal/    Metal 骨架（Apple）
+│   └── driver-shell/     特权驱动通道壳子（只要求签名，不接实现）
+├── kernels/              *.wgsl/*.spv/*.ptx（按后端分开）
+├── scripts/              conformance* / cuda_overlap_probe
 └── docs/
+    ├── BACKENDS.md       每厂商独立 backend 的规则与矩阵
+    ├── DRIVER-CHANNEL.md 特权驱动通道：壳子、签名要求、后期阶段
     ├── DESIGN.md         架构、后端矩阵、分阶段路线
-    └── BENCH.md          全部性能读数与负结果
+    ├── BENCH.md          全部性能读数与负结果
+    ├── API-V0.2-RFC.md   Runtime API 草案
+    └── CONFORMANCE.md    统一测试入口
 ```
 
 ## 相关

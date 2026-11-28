@@ -12,7 +12,7 @@ cuVein（arXiv:2611.14741）的核心洞察是：优化 GPU 数据搬运，关�
 > optimizations guided by PCDepGraph eliminate up to 90.18% of memory instructions
 > and yield up to 2.84x kernel speedup
 
-gpulib 现在有 6 个 kernel，块级复用做得参差不齐——这正是可以系统化补齐的地方。
+gpulib 现在有 28 对 kernel，块级复用做得参差不齐——这正是可以系统化补齐的地方。
 
 ## 二、现状拆解（复用范围 × 各 kernel）
 
@@ -145,7 +145,7 @@ trit 张量 = { pos: bitplane, neg: bitplane, scale: f32 }
 1. **把 P3 的复用分析做成工具**：输入 WGSL、输出「每个 load 的复用范围 + 建议」
 2. **用它在 `swd_sort` 上验证**（第 1 项优化，收益最大、可量化）
 3. **把三进制 IR 抽出来**：`trit_dot` / `trit_gemm` 作为一等公民，而非手写位平面
-4. **先只做 Vulkan 后端**（现有 71 项测试就是回归网），CUDA 后端等 Vulkan 稳定后再加
+4. **先只做 Vulkan 后端**（现有 63 项测试就是回归网），CUDA 后端等 Vulkan 稳定后再加
 
 ## 五、参考论文
 

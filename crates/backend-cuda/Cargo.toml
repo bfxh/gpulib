@@ -1,0 +1,10 @@
+[package]
+name = "gpulib-cuda"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+gpulib-core = { path = "../core" }
+libloading = "0.8"
+bytemuck.workspace = true

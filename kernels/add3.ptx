@@ -1,0 +1,48 @@
+.version 8.0
+.target sm_80
+.address_size 64
+
+.visible .entry add3(
+    .param .u64 a,
+    .param .u64 b,
+    .param .u64 c,
+    .param .u64 out,
+    .param .u64 nptr
+)
+{
+    .reg .pred %p1;
+    .reg .u32 %r1, %r2, %r3, %r4, %r5;
+    .reg .u64 %rd1, %rd2, %rd3, %rd4, %rd5, %rd6, %rd7, %rd8, %rd9;
+    .reg .f32 %f1, %f2, %f3, %f4;
+
+    ld.param.u64 %rd1, [a];
+    ld.param.u64 %rd2, [b];
+    ld.param.u64 %rd3, [c];
+    ld.param.u64 %rd4, [out];
+    ld.param.u64 %rd9, [nptr];
+    ld.global.u32 %r1, [%rd9];
+
+    mov.u32 %r2, %ctaid.x;
+    mov.u32 %r3, %ntid.x;
+    mov.u32 %r4, %tid.x;
+    mad.lo.u32 %r5, %r2, %r3, %r4;
+
+    setp.ge.u32 %p1, %r5, %r1;
+    @%p1 bra DONE;
+
+    mul.wide.u32 %rd5, %r5, 4;
+    add.u64 %rd6, %rd1, %rd5;
+    add.u64 %rd7, %rd2, %rd5;
+    add.u64 %rd8, %rd3, %rd5;
+    add.u64 %rd9, %rd4, %rd5;
+
+    ld.global.f32 %f1, [%rd6];
+    ld.global.f32 %f2, [%rd7];
+    ld.global.f32 %f3, [%rd8];
+    add.f32 %f4, %f1, %f2;
+    add.f32 %f4, %f4, %f3;
+    st.global.f32 [%rd9], %f4;
+
+DONE:
+    ret;
+}

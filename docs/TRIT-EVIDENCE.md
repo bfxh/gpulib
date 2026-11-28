@@ -309,7 +309,7 @@ cargo run --release -p gpulib-vulkan --example bench_gemm_diag
 cargo run --release -p gpulib-vulkan --example bench_splitk
 ```
 
-全部 73 项正确性测试（含交错布局回归测试）：
+全部 63 项当前 Vulkan 集成测试（含交错布局回归测试）：
 
 ```bash
 cargo test --release

@@ -1,0 +1,123 @@
+//! conv3x3(2x) + scale/bias + affine + ReLU 的 CUDA 正确性测试。
+//!
+//! 这是 naive 每线程一个输出像素的 PTX lowering，用来验证 epilogue 真的进了
+//! 同一个 kernel；性能版仍然是 tiled conv。
+
+use gpulib_core::{BindingKind, Device, Kernel, KernelSource};
+use gpulib_cuda::CudaDevice;
+use gpulib_trit::conv::Conv2xFusedSpec;
+
+fn cuda() -> CudaDevice {
+    match CudaDevice::new() {
+        Ok(d) => d,
+        Err(e) => {
+            eprintln!("skip conv fusion：{e}");
+            std::process::exit(0);
+        }
+    }
+}
+
+fn pack_i8(vals: &[i8]) -> Vec<u32> {
+    vals.chunks(4)
+        .map(|c| {
+            let mut w = 0u32;
+            for (i, &v) in c.iter().enumerate() {
+                w |= ((v as u8) as u32) << (i * 8);
+            }
+            w
+        })
+        .collect()
+}
+
+#[test]
+fn conv_bias_relu_matches_cpu() {
+    let dev = cuda();
+    let spec = Conv2xFusedSpec {
+        cout: 4,
+        cin: 4,
+        h: 8,
+        w: 8,
+    };
+    let ih = spec.h / 2;
+    let iw = spec.w / 2;
+    let in_plane = ih * iw;
+    let out_plane = spec.h * spec.w;
+
+    let input: Vec<f32> = (0..spec.cin * in_plane)
+        .map(|i| (i as f32) * 0.03125 - 1.0)
+        .collect();
+    let mut weights = vec![0i8; spec.cout * spec.cin * 9];
+    for oc in 0..spec.cout {
+        for k in 0..spec.cin * 9 {
+            weights[oc * spec.cin * 9 + k] = (((oc * 11 + k * 7) % 9) as i8) - 4;
+        }
+    }
+    let packed = pack_i8(&weights);
+    assert_eq!(packed.len(), spec.cout * spec.words());
+
+    let scale: Vec<f32> = (0..spec.cout).map(|oc| 0.5 + oc as f32 * 0.1).collect();
+    let bias: Vec<f32> = (0..spec.cout).map(|oc| oc as f32 * 0.2 - 0.4).collect();
+    let ga: Vec<f32> = (0..spec.cout).map(|oc| 1.0 + oc as f32 * 0.05).collect();
+    let gb: Vec<f32> = (0..spec.cout).map(|oc| -0.15 * oc as f32).collect();
+
+    let ptx = spec.lower_ptx("conv_bias_relu").expect("lower conv");
+    let bi = dev.create_buffer(input.len() * 4).expect("input");
+    let bw = dev.create_buffer(packed.len() * 4).expect("weights");
+    let bs = dev.create_buffer(scale.len() * 4).expect("scale");
+    let bb = dev.create_buffer(bias.len() * 4).expect("bias");
+    let bga = dev.create_buffer(ga.len() * 4).expect("ga");
+    let bgb = dev.create_buffer(gb.len() * 4).expect("gb");
+    let bo = dev.create_buffer(spec.cout * out_plane * 4).expect("out");
+
+    dev.upload(bi, bytemuck::cast_slice(&input)).expect("upload input");
+    dev.upload(bw, bytemuck::cast_slice(&packed)).expect("upload weights");
+    dev.upload(bs, bytemuck::cast_slice(&scale)).expect("upload scale");
+    dev.upload(bb, bytemuck::cast_slice(&bias)).expect("upload bias");
+    dev.upload(bga, bytemuck::cast_slice(&ga)).expect("upload ga");
+    dev.upload(bgb, bytemuck::cast_slice(&gb)).expect("upload gb");
+
+    let kernel = Kernel {
+        source: KernelSource::Ptx(ptx),
+        entry: "conv_bias_relu".into(),
+        workgroup: [256, 1, 1],
+        bindings: vec![BindingKind::Storage; 7],
+    };
+    let pipe = dev.compile(&kernel).expect("compile conv");
+    let total = (spec.cout * out_plane) as u32;
+    dev.dispatch(
+        pipe,
+        &[bi, bw, bs, bb, bga, bgb, bo],
+        [total.div_ceil(256), 1, 1],
+    )
+    .expect("dispatch conv");
+    dev.sync().expect("sync");
+
+    let got: Vec<f32> = bytemuck::cast_slice(&dev.download(bo).expect("download")).to_vec();
+    for oc in 0..spec.cout {
+        for y in 0..spec.h {
+            for x in 0..spec.w {
+                let mut acc = 0.0f32;
+                for c in 0..spec.cin {
+                    for ky in 0..3 {
+                        for kx in 0..3 {
+                            let (iy, ix) = spec.input_coord(y, x, ky, kx);
+                            if iy >= 0 && iy < ih as isize && ix >= 0 && ix < iw as isize {
+                                let k = c * 9 + ky * 3 + kx;
+                                acc += input[c * in_plane + iy as usize * iw + ix as usize]
+                                    * weights[oc * spec.cin * 9 + k] as f32;
+                            }
+                        }
+                    }
+                }
+                let expected =
+                    ((acc * scale[oc] + bias[oc]) * ga[oc] + gb[oc]).max(0.0);
+                let idx = oc * out_plane + y * spec.w + x;
+                assert!(
+                    (got[idx] - expected).abs() <= 1e-3,
+                    "oc={oc} y={y} x={x}: got {}, expected {expected}",
+                    got[idx]
+                );
+            }
+        }
+    }
+}

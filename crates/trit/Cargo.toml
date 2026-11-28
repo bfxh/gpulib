@@ -1,0 +1,13 @@
+[package]
+name = "gpulib-trit"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+gpulib-core = { path = "../core" }
+
+[dev-dependencies]
+gpulib-vulkan = { path = "../backend-vulkan" }
+gpulib-cuda = { path = "../backend-cuda" }
+bytemuck.workspace = true

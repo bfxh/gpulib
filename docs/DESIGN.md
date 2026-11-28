@@ -17,7 +17,7 @@
 
 - compute-only：GEMM、conv、elementwise、reduce、softmax/attention、量化矩阵乘
 - 平台：Windows / Linux / macOS
-- 厂商：NVIDIA / AMD / Intel（Vulkan）、Apple（Metal）、华为昇腾（CANN）
+- 厂商：NVIDIA（CUDA + Vulkan）、AMD（HIP + Vulkan）、Intel（Vulkan）、Apple（Metal）、华为昇腾（CANN）
 - 性能：同一 kernel 不低于 wgpu 后端；Vulkan 路径目标 ≥ 1.2×
 - 依赖：单个后端的编译依赖明显少于 wgpu
 
@@ -36,8 +36,8 @@
 |  core：Device / Buffer / Kernel / Pipeline / Queue     |
 |        （trait 定义，只依赖 std + bytemuck + thiserror） |
 +------------------------------------------------------+
-|  backend-vulkan | backend-metal | backend-cann | backend-cuda |
-|      (ash)     |    (metal)     |  (CANN-sys)   |   (cudarc)   |
+|  backend-vulkan | backend-cuda | backend-hip | backend-cann | backend-metal |
+|      (ash)     |  (CUDA driver)|   (HIP)     |  (CANN-sys)  |     (metal)   |
 +------------------------------------------------------+
 ```
 
@@ -50,7 +50,8 @@ core 不依赖任何图形栈；后端各自独立成 crate，可按平台/厂�
 - Vulkan：GLSL → SPIR-V（`shaderc` 或预编译产物入仓）
 - Metal：MSL
 - 昇腾：AscendC
-- CUDA（可选快速路径）：CUDA C / PTX
+- NVIDIA：CUDA C / PTX（当前 driver API 直接吃 PTX）
+- AMD：HIP C++ → HSACO / code object
 
 代价：同一算法要写 N 份 kernel；收益：每个后端都能用满平台特性，且失败可以按后端绕开。
 一致性用「算法说明文件 + 各后端实现的对照测试」保证，而不是共享源码。
@@ -64,7 +65,8 @@ core 不依赖任何图形栈；后端各自独立成 crate，可按平台/厂�
 | **P2** | conv / elementwise / reduce，迁移 driftnet 的 kernel | 逐 kernel 对照 driftnet 现有 wgpu 输出，误差 < 1e-5 |
 | **P3** | Metal 后端 | macOS 上跑通 P0~P2 的对照测试 |
 | **P4** | CANN 后端（昇腾） | 需 Atlas 卡 + CANN SDK |
-| **P5** | CUDA 快速路径（可选） | NVIDIA 上作为高性能通道 |
+| **P5** | CUDA 后端（NVIDIA） | **最小闭环已落地**：PTX vector_add 正确；双 stream 2.01× |
+| **P6** | HIP 后端（AMD） | 需 AMD/ROCm 真机；骨架已就位 |
 
 ## 6. 每个阶段的硬验收
 

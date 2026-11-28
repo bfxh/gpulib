@@ -437,6 +437,184 @@ write-combined 内存，读回慢一个数量级。wgpu 用 `MemoryHints` 挡的
 回归确认：`bench_pool_recycle` 稳态 200 轮仍恒为 1 块；抖动（1..8 MB）与 32 MB
 大块复用均无退化。
 
+## 双 stream 重叠基准（2026-11-28～29）——queue 0/1 已创建，但当前负载没有观测到重叠
+
+`examples/bench_stream_overlap.rs` 用两组独立 CONV_TILED workload，对比“两条 stream 串行”
+和“两条 stream 同时 submit”。设备创建 2 个 compute queue，stream 轮询绑定；`Caps.multi_queue=true`。
+
+| 负载 | 串行 | 并行 | speedup |
+|---|---:|---:|---:|
+| 32 workgroups × 1 次 dispatch | 2.377 ms | 2.559 ms | 0.93× |
+| 1 workgroup × 32 次 dispatch（cin=1024） | 62.694 ms | 66.851 ms | 0.94× |
+| 1 workgroup × 8 次 dispatch（cin=4096） | 62.721 ms | 62.981 ms | 1.00× |
+| 独立 pipeline：CONV_TILED vs GEMM_TRIT_TILED | 76.305 ms | 77.218 ms | 0.99× |
+| 双 VkDevice：device0 conv / device1 gemm | 77.131 ms | 78.398 ms | 0.98× |
+| 双进程：两个独立进程各 8 次 conv | 69.986 ms | 211.814 ms | 0.33× |
+
+结论：**不能把 `Caps.multi_queue=true` 当成“双 stream 已重叠”**。当前驱动/负载下，
+两条 queue 的提交没有带来墙钟收益，甚至略慢。`GPULIB_DEBUG_QUEUES=1` 可确认绑定的是两个
+不同的 queue 句柄（`stream 0 -> queue 0/2`、`stream 1 -> queue 1/2`），所以不是“都落到 queue 0”的实现 bug。
+`bench_stream_overlap_independent.rs` 又换成 **两个不同的 shader/pipeline**（conv / gemm），
+仍然是 0.99×，因此“同 pipeline 被驱动串行化”也可以排除。再用两个独立 `VkDevice` 做对照，
+仍是 0.98×，所以**也不是单设备内 queue alias**。最后用两个独立进程各跑一个 conv，
+并行反而 0.33×（211.8 ms vs 串行 70.0 ms），说明**也不是 host 提交线程的问题**；
+跨进程反而更慢，可能叠加了 WDDM context 时间片/抢占开销。但下面的 CUDA 对照证明
+WDDM 本身能重叠，所以最终归因是 **Vulkan 队列/提交路径**，不是整个 OS/GPU 不能并行。
+
+## CUDA driver 对照（2026-11-29）——硬件/WDDM 能重叠，Vulkan 路径拿不到
+
+为了区分“GPU/WDDM 不行”与“Vulkan 路径不行”，用 `scripts/cuda_overlap_probe.ps1`
+直接调用 `nvcuda.dll`：PTX 内核只启 1 个线程、1 个 block，循环 50M 次，两个 CUDA stream
+分别 launch 同一个内核。
+
+| 路径 | 串行 | 并行 | speedup |
+|---|---:|---:|---:|
+| CUDA driver API（C# 探针）：两个 stream 各 1 个 spin 内核 | 246.986 ms | 123.118 ms | **2.01×** |
+| `gpulib-cuda` 后端：两个 `CudaStream` 各 1 个 spin | 244.278 ms | 122.064 ms | **2.00×** |
+
+同一台 Windows + WDDM + 4060 Ti，CUDA stream 能拿到接近线性的重叠；而 Vulkan 的
+双 stream 只有 0.93–1.00×（独立 pipeline 0.99×、双 VkDevice 0.98×、双进程 0.33×）。
+`gpulib-cuda` 的 PTX vector_add 也已通过 CPU 对照（4096 元素）。
+`inspect` 还确认这台机器 Vulkan 只有一个队列族：`family 0, count=16,
+GRAPHICS|COMPUTE|TRANSFER|SPARSE_BINDING`，没有独立的 compute-only 队列族。
+
+结论：**不是 GPU/WDDM 不能并行，是当前 Vulkan 队列/提交路径没有拿到 CUDA 同等的并发**。
+Vulkan 侧继续调 queue 绑定没有收益；要让 `gpulib` 真正拿到多 stream 性能，需要 CUDA 第二后端
+（或 CUDA interop），否则 `Stream` 只能当 ordering API 用，不能当性能卖点。
+
+## CUDA 启动延迟（2026-11-29）
+
+1 block / 1 thread / spin 只跑 1 次；单位 µs/launch。`enqueue` 是连续提交 1000 次、
+最后只 sync 一次；`launch+sync` 是每次提交都等一次往返。
+
+| 环境 / 路径 | enqueue | launch+sync each |
+|---|---:|---:|
+| Windows `gpulib-cuda` | **5.80** | 12.53 |
+| Windows CUDA driver（C# P/Invoke） | 6.70 | 11.13 |
+| WSL2 `gpulib-cuda`（Ubuntu-24.04） | **2.14** | 40.45 |
+
+读法：
+
+- Windows 上 5.8 µs 基本就是 `cuLaunchKernel` 的提交成本，连续提交 1000 次会被它卡住；
+- WSL2 的 host 入队降到 2.14 µs，但“每次 launch+sync”反而更差（40.45 µs），说明
+  **WSL2 适合批量提交，不适合逐核同步**；
+- 这不是原生 Linux 读数；WSL2 仍跑在 Windows 宿主上，原生 Linux 需要另装系统/双系统验证。
+
+复现：
+
+```powershell
+cargo run --release -p gpulib-cuda --example bench_launch_latency
+pwsh -NoProfile -File scripts/cuda_overlap_probe.ps1
+```
+
+WSL2：
+
+```bash
+cd /mnt/d/KF/gpulib
+export LD_LIBRARY_PATH=/usr/lib/wsl/lib:$LD_LIBRARY_PATH
+cargo run --release -p gpulib-cuda --example bench_launch_latency
+```
+
+## CUDA Graph（2026-11-29）
+
+`gpulib-cuda` 的 capture/replay 最小闭环。负载：1000 个 1-block / 1-thread spin，
+`iters=1`，固定 buffer、固定 grid，直接对照：
+
+| 提交方式 | 总时间 | 折算 |
+|---|---:|---:|
+| 逐次 `dispatch`（1000 次） | **5.547 ms** | 5.55 µs/launch |
+| 一次 graph replay（1000 个节点） | **0.770 ms** | 0.77 µs/kernel |
+| 单 kernel graph replay | 0.012 ms | 11.90 µs/replay |
+
+结论：**节点多时 graph 有 7.20×**；单 kernel graph 反而比直接 launch 贵（11.9 µs），
+所以 Graph 只适合固定序列、节点较多的重复推理，不适合“一个 kernel 也套 graph”。
+
+复现：
+
+```powershell
+cargo run --release -p gpulib-cuda --example bench_cuda_graph
+```
+
+### Graph 在真实多 kernel 链上的交叉点
+
+`vector_add` 链（workgroup=256），每 case 固定 buffer、固定 grid：
+
+| n | kernels | 逐次 dispatch | 一次 graph replay | speedup | 判断 |
+|---:|---:|---:|---:|---:|---|
+| 4096 | 128 | 0.822 ms | **0.129 ms** | **6.36×** | Graph 有收益 |
+| 65536 | 32 | 0.203 ms | **0.054 ms** | **3.77×** | Graph 有收益 |
+| 1048576 | 8 | 0.087 ms | 0.077 ms | **1.13×** | 执行占主导 |
+
+读法：
+
+- n 小、节点多：5.5 µs/launch 的 host 成本占主导，Graph 直接把它压掉；
+- n 大、节点少：kernel 执行占主导，Graph 只省一点提交，1.13× 不值得为它加复杂度；
+- 这正是 **Trit 融合该上的位置**：减少节点/中间 buffer，而不是继续给大 kernel 套 Graph。
+
+复现：
+
+```powershell
+cargo run --release -p gpulib-cuda --example bench_cuda_graph_chain
+```
+
+## 融合 vs Graph（手写 add3 原型，2026-11-29）
+
+两次 `vector_add`：`t = a+b`，`out = t+c`；一次 `add3`：`out = a+b+c`。
+固定 buffer / 固定 grid，`workgroup=256`，取 5 次最小值：
+
+| n | 两次 launch | 两节点 Graph | 一次 fused add3 | fused/direct | fused/graph |
+|---:|---:|---:|---:|---:|---:|
+| 4096 | 0.015 ms | **0.009 ms** | 0.013 ms | 1.17× | **0.72×** |
+| 65536 | 0.016 ms | 0.014 ms | 0.014 ms | 1.17× | 1.01× |
+| 1048576 | 0.029 ms | 0.027 ms | **0.021 ms** | **1.36×** | **1.27×** |
+
+读法：
+
+- **小 n**：Graph 把两次 host launch 压成一次，赢过融合；融合只省内存流量，省不了 launch。
+- **大 n**：融合减少一次中间 buffer 往返，`1.36×` 直接收益，且比 Graph 再快 `1.27×`。
+- 所以不是“Graph 或融合二选一”，而是按 n 选：小 n 上 Graph，大 n 上融合；两者都大时先融合再 Graph。
+- 这只是手写 `add3`，不是 Trit IR；但它证明融合的收益方向是对的。
+
+正确性：`crates/backend-cuda/tests/fused_add3.rs`，4096 元素 CPU 对照通过。
+
+复现：
+
+```powershell
+cargo run --release -p gpulib-cuda --example bench_cuda_fusion
+```
+
+### Trit IR lowering 验收
+
+`crates/trit/src/fusion.rs` 已把同类表达式 lowering 成 PTX：
+
+```rust
+let e = ElementwiseExpr::add(
+    ElementwiseExpr::add(ElementwiseExpr::Input(0), ElementwiseExpr::Input(1)),
+    ElementwiseExpr::Input(2),
+);
+let ptx = e.lower_ptx("fused_add3", 3)?;
+```
+
+`crates/trit/tests/fusion_cuda.rs` 把生成的 PTX 交给 `gpulib-cuda`，4096 元素与 CPU
+对照通过。`crates/trit/examples/bench_ir_fusion.rs` 用同一份生成 PTX 跑基准：
+
+| n | 两次 vector_add | 两节点 Graph | IR 生成 add3 | IR/direct | IR/graph |
+|---|---:|---:|---:|---:|---:|
+| 4096 | 0.015 ms | 0.014 ms | 0.014 ms | 1.07× | 0.98× |
+| 65536 | 0.017 ms | 0.014 ms | 0.014 ms | 1.22× | 1.01× |
+| 1048576 | 0.030 ms | 0.027 ms | 0.022 ms | 1.37× | 1.26× |
+
+结论与手写 add3 一致：小 n 两节点 Graph 略好，大 n 融合减少中间 buffer 后赢。
+q8 输出走 `lower_ptx_q8`（`cvt.rni.s32.f32` + clamp + `st.global.s8`），
+`tests/fusion_q8_cuda.rs` 1024 个 i8 与 CPU 对照通过。
+
+### conv + bias + ReLU PTX
+
+`crates/trit/src/conv.rs` 生成 2x 上采样 3×3 conv 的 naive PTX，权重按
+`conv_tiled.wgsl` 的 packed i8 布局读取，epilogue `max((acc*scale+bias)*ga+gb, 0)`
+在同一个 kernel 里。`tests/conv_fusion_cuda.rs` 用 cout=cin=4、8×8 输出做
+CPU 对照通过。它只验证融合正确性，性能内核仍是 tiled conv。
+
 ## 剩余优化
 
 1. Metal 后端（macOS）**骨架已就位**；CANN 后端（昇腾）**骨架已就位**——两者都缺真机验证

@@ -3,9 +3,13 @@ resolver = "3"
 members = [
     "crates/core",
     "crates/spv-gen",
+    "crates/trit",
     "crates/backend-vulkan",
+    "crates/backend-cuda",
+    "crates/backend-hip",
     "crates/backend-cann",
     "crates/backend-metal",
+    "crates/driver-shell",
 ]
 
 [workspace.package]

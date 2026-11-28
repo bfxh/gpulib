@@ -54,7 +54,7 @@ Vulkan 通过 `VK_KHR_cooperative_matrix` 把 Tensor Core 暴露出来——官�
 ## 后续步骤
 
 1. **能力探测**（本次完成）：`cooperative_matrix_properties()` + `coopmat_probe` 示例
-2. 写 `matmul_cm` kernel：用 `OpCooperativeMatrixMulAdd`，对照 CPU 参考验证（复用现有 71 项测试框架）
+2. 写 `matmul_cm` kernel：用 `OpCooperativeMatrixMulAdd`，对照 CPU 参考验证（复用现有 63 项测试框架）
 3. 接进 `conv_tiled` 内层循环：把 im2col 视图映射成 f16/int8 矩阵乘
 4. 回归 `conv_tiled_various_shapes` 与 `bench_conv`，确认读数提升
 

@@ -30,6 +30,78 @@ impl std::error::Error for Error {}
 
 pub type Result<T> = std::result::Result<T, Error>;
 
+/// 后端能力的统一描述。
+///
+/// 目的：调用方不再靠“猜”或硬编码决定 kernel 路径。后端只报告**当前已启用**
+/// 的能力；设备支持但没在 `create_device` 启用的扩展，这里应为 `false`。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Caps {
+    /// 设备名，例如 `NVIDIA GeForce RTX 4060 Ti`。
+    pub device_name: String,
+    /// Vulkan / Metal / CANN API 版本，后端自定义格式。
+    pub api_version: String,
+    /// subgroup 基本操作（ballot / broadcast / reduce）。
+    pub subgroup_ops: bool,
+    /// subgroup shuffle（`subgroupShuffle*`）。
+    pub subgroup_shuffle: bool,
+    /// cooperative matrix / tensor core 路径。
+    pub cooperative_matrix: bool,
+    /// timestamp query。
+    pub timestamp: bool,
+    /// push constant 是否可用（大小见 `max_push_constant_size`）。
+    pub push_constants: bool,
+    /// 单 workgroup 最大线程数 `(x, y, z)`。
+    pub max_workgroup: [u32; 3],
+    /// 单次 dispatch 最大 workgroup 数 `(x, y, z)`。
+    pub max_dispatch: [u32; 3],
+    /// 单个 storage buffer 最大字节数。
+    pub max_storage_buffer_range: usize,
+    /// push constant 最大字节数。
+    pub max_push_constant_size: usize,
+    /// f16 算术（不是“能存 f16”）。
+    pub f16: bool,
+    /// bf16 算术。
+    pub bf16: bool,
+    /// fp8 算术。
+    pub fp8: bool,
+    /// int8 dot（dp4a 一类）。
+    pub int8_dot: bool,
+    /// descriptor indexing / bindless。
+    pub descriptor_indexing: bool,
+    /// 队列族内是否有多个 compute queue。
+    pub multi_queue: bool,
+    /// timeline semaphore。
+    pub timeline: bool,
+    /// 是否支持 command graph（CUDA Graph / hipGraph / CANN graph 等）。
+    pub graph: bool,
+}
+
+impl Default for Caps {
+    fn default() -> Self {
+        Self {
+            device_name: String::new(),
+            api_version: String::new(),
+            subgroup_ops: false,
+            subgroup_shuffle: false,
+            cooperative_matrix: false,
+            timestamp: false,
+            push_constants: false,
+            max_workgroup: [1, 1, 1],
+            max_dispatch: [1, 1, 1],
+            max_storage_buffer_range: 0,
+            max_push_constant_size: 0,
+            f16: false,
+            bf16: false,
+            fp8: false,
+            int8_dot: false,
+            descriptor_indexing: false,
+            multi_queue: false,
+            timeline: false,
+            graph: false,
+        }
+    }
+}
+
 /// 缓冲区句柄（由后端分配并解释）。
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct BufferId(pub u64);
@@ -48,6 +120,10 @@ pub enum KernelSource {
     SpirV(Vec<u32>),
     /// GLSL 源码（由后端编译成 SPIR-V）。
     Glsl(String),
+    /// 预编译 / 驱动 JIT 的 PTX（CUDA driver API）。
+    Ptx(String),
+    /// HIP C++ 源码（AMD ROCm，后端负责编译成 code object）。
+    Hip(String),
     /// Metal Shading Language。
     Msl(String),
     /// AscendC 源码（昇腾）。
@@ -79,6 +155,31 @@ pub struct Kernel {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct PipelineId(pub u64);
 
+/// 一次 GPU 提交的完成事件（由 `Stream::submit` 返回）。
+///
+/// 事件句柄由后端解释；调用方只负责把它交回 `Stream::wait` 或 `Stream::sync`。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct EventId(pub u64);
+
+/// 一条独立的命令流。
+///
+/// v0.2b 先只支持 compute dispatch：上传/回读仍走 `Device`，避免把 staging
+/// 生命周期和 stream 提交顺序混在一起。后续版本再把 `upload` / `download`
+/// 收进 stream。
+pub trait Stream: Send + Sync {
+    /// 把一次 dispatch 记录到这条流（不立即提交）。
+    fn dispatch(&self, pipeline: PipelineId, buffers: &[Buffer], groups: [u32; 3]) -> Result<()>;
+
+    /// 结束当前录制并提交，返回完成事件；没有待提交命令时也返回一个已提交事件。
+    fn submit(&self) -> Result<EventId>;
+
+    /// 等待某个事件完成。事件只能等待一次。
+    fn wait(&self, event: EventId) -> Result<()>;
+
+    /// 提交当前录制，并等待这条流的所有未完成事件。
+    fn sync(&self) -> Result<()>;
+}
+
 /// 后端必须实现的设备接口。
 ///
 /// 设计约束：只暴露 compute 需要的东西。没有纹理、没有渲染通道、没有 bind group 样板——
@@ -86,6 +187,16 @@ pub struct PipelineId(pub u64);
 pub trait Device: Send + Sync {
     /// 后端名称，例如 `vulkan/nvidia`、`metal/apple`、`cann/ascend`。
     fn name(&self) -> &str;
+
+    /// 当前设备已经启用的能力。默认返回保守的空能力集。
+    fn caps(&self) -> Caps {
+        Caps::default()
+    }
+
+    /// 创建一条独立命令流。默认未实现：只有真正支持独立命令缓冲的后端才覆盖。
+    fn create_stream(&self) -> Result<Box<dyn Stream + '_>> {
+        Err(Error::Unimplemented("create_stream：该后端未提供 Stream"))
+    }
 
     /// 分配 `len` 字节的 device buffer（同时可作为读写目标）。
     ///
@@ -124,7 +235,9 @@ pub trait Device: Send + Sync {
     /// （相对误差约 5e-4），可以直接当近似 f32 用；代价是只省一半带宽而非四分之三。
     /// 默认未实现；提供内置打包 kernel 的后端（Vulkan）会覆盖它。
     fn download_f16(&self, _buffer: Buffer) -> Result<Vec<f32>> {
-        Err(Error::Unimplemented("download_f16：该后端未提供内置 fp16 打包"))
+        Err(Error::Unimplemented(
+            "download_f16：该后端未提供内置 fp16 打包",
+        ))
     }
 
     /// 把 int8 数据上传并反量化到 f32 buffer：**只传 1/4 数据**（GPU 内反量化）。
@@ -154,7 +267,7 @@ pub fn upload_f32<D: Device + ?Sized>(dev: &D, buffer: Buffer, data: &[f32]) -> 
 pub fn upload_many_f32<D: Device + ?Sized>(dev: &D, items: &[(Buffer, &[f32])]) -> Result<()> {
     let pairs: Vec<(Buffer, &[u8])> = items
         .iter()
-        .map(|(buffer, data)| (*buffer, bytemuck::cast_slice(*data)))
+        .map(|(buffer, data)| (*buffer, bytemuck::cast_slice(data)))
         .collect();
     dev.upload_many(&pairs)
 }

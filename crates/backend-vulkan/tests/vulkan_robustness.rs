@@ -13,8 +13,8 @@
 use std::sync::Mutex;
 
 use gpulib_core::{
-    BindingKind, Buffer, BufferId, Device, Error, Kernel, KernelSource, PipelineId, download_f32,
-    upload_f32,
+    download_f32, upload_f32, BindingKind, Buffer, BufferId, Device, Error, Kernel, KernelSource,
+    PipelineId,
 };
 use gpulib_vulkan::VulkanDevice;
 
@@ -227,9 +227,10 @@ fn compile_same_bindings_twice_succeeds() {
     let dev = dev();
     let k = vector_add_kernel();
     let p1 = dev.compile(&k).expect("第一次编译");
-    let p2 = dev.compile(&k).expect("第二次编译应复用 layout 并成功");
-    // 两个 pipeline id 应当不同（每次 compile 新建 pipeline 对象）。
-    assert_ne!(p1.0, p2.0, "两次 compile 应产生不同的 pipeline id");
+    let p2 = dev.compile(&k).expect("第二次编译应命中 pipeline cache");
+    // v0.2 起 compile 按 (SPIR-V, entry, workgroup, bindings) 复用：
+    // 同一 kernel 第二次编译应返回同一个 pipeline id，避免对象持续增长。
+    assert_eq!(p1.0, p2.0, "同 kernel 两次 compile 应复用同一个 pipeline");
 }
 
 #[test]
@@ -314,4 +315,66 @@ fn pool_stats_are_internally_consistent() {
     let after = dev.pool_stats();
     assert_eq!(after.live_buffers, 0, "全部释放后不应有存活 buffer");
     assert!(after.free_bytes > 0, "释放后应有可复用空闲空间");
+}
+
+// ---------------------------------------------------------------- Caps / pipeline 生命周期
+
+#[test]
+fn caps_and_pipeline_lifecycle() {
+    let _g = gpu();
+    let dev = dev();
+    let caps = dev.caps();
+    assert!(!caps.device_name.is_empty(), "Caps 应报告设备名");
+    assert!(caps.max_workgroup[0] >= 1, "max_workgroup 应有效");
+    assert!(
+        caps.max_push_constant_size > 0,
+        "Vulkan 设备应报告 push constant 上限"
+    );
+
+    let k = vector_add_kernel();
+    let p = dev.compile(&k).expect("编译");
+    assert_eq!(dev.pipeline_count(), 1, "同 kernel 只应有一个 pipeline");
+    dev.destroy_pipeline(p).expect("销毁 pipeline");
+    assert_eq!(dev.pipeline_count(), 0, "销毁后 pipeline 数应回零");
+}
+
+// ---------------------------------------------------------------- descriptor 池扩容
+
+#[test]
+fn descriptor_pool_grows_beyond_one_pool() {
+    let _g = gpu();
+    let dev = dev();
+    let pipe = dev.compile(&vector_add_kernel()).expect("编译 vector_add");
+    let n = 1024usize;
+    let mut outs = Vec::new();
+
+    // 300 个不同 buffer 组合 > 单个 pool 的 256 个 set；验证按需追加 pool。
+    for i in 0..300u32 {
+        let a: Vec<f32> = (0..n).map(|k| (i as f32) + k as f32 * 0.25).collect();
+        let b: Vec<f32> = vec![1.0; n];
+        let ba = dev.create_buffer(n * 4).expect("分配 a");
+        let bb = dev.create_buffer(n * 4).expect("分配 b");
+        let bo = dev.create_buffer(n * 4).expect("分配 out");
+        upload_f32(&dev, ba, &a).expect("上传 a");
+        upload_f32(&dev, bb, &b).expect("上传 b");
+        let groups = [(n as u32).div_ceil(256), 1, 1];
+        dev.dispatch(pipe, &[ba, bb, bo], groups).expect("派发");
+        outs.push((bo, a));
+    }
+    dev.sync().expect("同步");
+    assert!(
+        dev.descriptor_cache_len() >= 300,
+        "descriptor set 缓存应覆盖 300 个组合，实际 {}",
+        dev.descriptor_cache_len()
+    );
+
+    let (last, a) = outs.last().expect("至少一个输出");
+    let got = download_f32(&dev, *last).expect("回读");
+    for (g, x) in got.iter().zip(a.iter()) {
+        assert!(
+            (*g - (*x + 1.0)).abs() <= 1e-5,
+            "输出不符：{g} vs {}",
+            *x + 1.0
+        );
+    }
 }
