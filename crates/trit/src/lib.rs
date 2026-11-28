@@ -5,14 +5,14 @@
 //! `kernels/trit_dot.spv`；`gemv` / `gemm` 已有 CUDA PTX lowering。
 //!
 //! `fusion` 模块是最小元素级融合 IR：`Add/Sub/Mul/Relu` 表达式树 →
-//! 一个 CUDA PTX kernel（可选 q8 输出）。`conv` 模块把 2x 上采样 3×3 conv +
-//! bias/affine/ReLU 的 epilogue 放进同一份 PTX：naive 版一线程一输出，tiled 版用
-//! 16×16 tile + shared memory 复用输入，vec4 版一个 block 处理 4 个 oc、每线程
-//! 4 个连续像素。`gemv` 模块把三值矩阵乘向量 lowering 成 warp-per-row 的 PTX
-//! （含 i32 / f32 epilogue），`gemm` 用 16×16 block、线程一输出，并提供按
-//! 32-word 分块的 shared tile 版和 f32 `scale/bias/ReLU` epilogue（global/shared
-//! 两条路径）；点积都走四次 `popc`。性能版仍需进一步向量化 / 多输出 / 更深融合，
-//! 不是完整 Trit 编译器。
+//! 一个 CUDA PTX kernel（可选 q8 输出），并支持可选 CSE。`conv` 模块把 2x
+//! 上采样 3×3 conv + bias/affine/ReLU 的 epilogue 放进同一份 PTX：naive 版
+//! 一线程一输出，tiled 版用 16×16 tile + shared memory 复用输入，vec4 版一个
+//! block 处理 4 个 oc、每线程 4 个连续像素。`gemv` 模块把三值矩阵乘向量
+//! lowering 成 warp-per-row 的 PTX（含 i32 / f32 epilogue），`gemm` 用 16×16
+//! block、线程一输出，并提供按 32-word 分块的 shared tile 版和 f32
+//! `scale/bias/ReLU` epilogue（global/shared 两条路径）；点积都走四次 `popc`。
+//! 性能版仍需进一步向量化 / 多输出 / 更深融合，不是完整 Trit 编译器。
 
 pub mod conv;
 pub mod fusion;

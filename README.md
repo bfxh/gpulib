@@ -157,6 +157,9 @@ let ptx = expr.lower_ptx("fused_add3", 3)?;
 验收：`cargo test -p gpulib-trit --test fusion_cuda`（4096 元素 CPU 对照）。
 `lower_ptx_q8` 生成 q8 输出（`clamp(round(x/scale)+zp, -128, 127)`），
 `cargo test -p gpulib-trit --test fusion_q8_cuda` 对照 i8 结果。
+`lower_ptx_cse` / `lower_ptx_q8_cse` 对输入和重复子表达式做 CSE：
+`(a+b)*(a+b)+c` 的全局 load 从 5 条降到 3 条；
+`fusion_cse_cuda` 4096 元素 CPU 对照通过。
 
 `crates/trit/src/gemv.rs` 是三值 GEMV：W/x 都是 pos/neg 双位平面，一个 warp
 处理一行，lane 按 32 步长遍历 words，四次 `popc` 算点积，`shfl.sync.down`

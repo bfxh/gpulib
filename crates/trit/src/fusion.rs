@@ -7,9 +7,10 @@
 //! - 只支持 f32；
 //! - 每个输入是独立的 storage buffer；
 //! - 输出一个 storage buffer，n 通过 uniform buffer 传入（与现有 CUDA 后端一致）；
-//! - 不做 CSE / 不做 tiling；先证明 IR → PTX 的路径成立。
+//! - 默认不做 CSE / tiling；`lower_ptx_cse` / `lower_ptx_q8_cse` 可选做公共子表达式消除。
 
 use gpulib_core::{Error, Result};
+use std::collections::HashMap;
 use std::fmt::Write;
 
 /// 元素级表达式树；`Input(i)` 对应 kernel 的第 i 个 storage buffer。
@@ -86,7 +87,12 @@ impl ElementwiseExpr {
 
     /// lowering 成 CUDA PTX。`entry` 是 PTX 入口名。
     pub fn lower_ptx(&self, entry: &str, inputs: usize) -> Result<String> {
-        self.lower_with_output(entry, inputs, Output::F32)
+        self.lower_with_output(entry, inputs, Output::F32, false)
+    }
+
+    /// 和 `lower_ptx` 相同，但对输入和中间子表达式做 CSE。
+    pub fn lower_ptx_cse(&self, entry: &str, inputs: usize) -> Result<String> {
+        self.lower_with_output(entry, inputs, Output::F32, true)
     }
 
     /// lowering 成 q8 输出：`q = clamp(round(x / scale) + zero_point, -128, 127)`。
@@ -99,6 +105,28 @@ impl ElementwiseExpr {
         scale: f32,
         zero_point: i32,
     ) -> Result<String> {
+        self.lower_q8(entry, inputs, scale, zero_point, false)
+    }
+
+    /// 和 `lower_ptx_q8` 相同，但对输入和中间子表达式做 CSE。
+    pub fn lower_ptx_q8_cse(
+        &self,
+        entry: &str,
+        inputs: usize,
+        scale: f32,
+        zero_point: i32,
+    ) -> Result<String> {
+        self.lower_q8(entry, inputs, scale, zero_point, true)
+    }
+
+    fn lower_q8(
+        &self,
+        entry: &str,
+        inputs: usize,
+        scale: f32,
+        zero_point: i32,
+        cse: bool,
+    ) -> Result<String> {
         if !(scale.is_finite() && scale > 0.0) {
             return Err(Error::Invalid(format!("q8 scale 必须为正有限数：{scale}")));
         }
@@ -107,17 +135,23 @@ impl ElementwiseExpr {
                 "q8 zero_point 超出 i8 范围：{zero_point}"
             )));
         }
-        self.lower_with_output(entry, inputs, Output::Q8 { scale, zero_point })
+        self.lower_with_output(entry, inputs, Output::Q8 { scale, zero_point }, cse)
     }
 
-    fn lower_with_output(&self, entry: &str, inputs: usize, output: Output) -> Result<String> {
+    fn lower_with_output(
+        &self,
+        entry: &str,
+        inputs: usize,
+        output: Output,
+        cse: bool,
+    ) -> Result<String> {
         if !valid_ident(entry) {
             return Err(Error::Invalid(format!(
                 "PTX entry 名非法：{entry}（只允许字母/数字/下划线）"
             )));
         }
         self.validate(inputs)?;
-        let mut gen = Codegen::new(entry, inputs);
+        let mut gen = Codegen::new(entry, inputs, cse);
         let result = gen.emit(self)?;
         Ok(gen.finish(&result, output))
     }
@@ -135,20 +169,36 @@ fn valid_ident(s: &str) -> bool {
         && chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
 }
 
+/// 结构 key，用于 CSE；常量按 bit pattern 区分，避免 NaN/±0 的 Eq 问题。
+fn expr_key(expr: &ElementwiseExpr) -> String {
+    match expr {
+        ElementwiseExpr::Input(i) => format!("i{i}"),
+        ElementwiseExpr::Const(v) => format!("c{:08x}", v.to_bits()),
+        ElementwiseExpr::Add(a, b) => format!("add({},{})", expr_key(a), expr_key(b)),
+        ElementwiseExpr::Sub(a, b) => format!("sub({},{})", expr_key(a), expr_key(b)),
+        ElementwiseExpr::Mul(a, b) => format!("mul({},{})", expr_key(a), expr_key(b)),
+        ElementwiseExpr::Relu(a) => format!("relu({})", expr_key(a)),
+    }
+}
+
 struct Codegen {
     entry: String,
     inputs: usize,
     body: String,
     next_f: usize,
+    cse: bool,
+    cache: HashMap<String, String>,
 }
 
 impl Codegen {
-    fn new(entry: &str, inputs: usize) -> Self {
+    fn new(entry: &str, inputs: usize, cse: bool) -> Self {
         Self {
             entry: entry.to_string(),
             inputs,
             body: String::new(),
             next_f: 1,
+            cse,
+            cache: HashMap::new(),
         }
     }
 
@@ -159,7 +209,18 @@ impl Codegen {
     }
 
     fn emit(&mut self, expr: &ElementwiseExpr) -> Result<String> {
-        match expr {
+        let key = if self.cse {
+            Some(expr_key(expr))
+        } else {
+            None
+        };
+        if let Some(k) = &key {
+            if let Some(f) = self.cache.get(k) {
+                return Ok(f.clone());
+            }
+        }
+
+        let result = match expr {
             ElementwiseExpr::Input(i) => {
                 let f = self.new_f();
                 let rd = i + 1; // %rd1..%rdN 是输入指针
@@ -207,7 +268,12 @@ impl Codegen {
                 writeln!(self.body, "    max.f32 {out}, {fa}, 0f00000000;").expect("写入 relu");
                 Ok(out)
             }
+        }?;
+
+        if let Some(k) = key {
+            self.cache.insert(k, result.clone());
         }
+        Ok(result)
     }
 
     fn finish(self, result: &str, output: Output) -> String {

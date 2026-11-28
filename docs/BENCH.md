@@ -607,6 +607,9 @@ let ptx = e.lower_ptx("fused_add3", 3)?;
 结论与手写 add3 一致：小 n 两节点 Graph 略好，大 n 融合减少中间 buffer 后赢。
 q8 输出走 `lower_ptx_q8`（`cvt.rni.s32.f32` + clamp + `st.global.s8`），
 `tests/fusion_q8_cuda.rs` 1024 个 i8 与 CPU 对照通过。
+`lower_ptx_cse` / `lower_ptx_q8_cse` 用结构 key 缓存重复子表达式；
+`(a+b)*(a+b)+c` 的全局 load 从 5 条降到 3 条，`tests/fusion_cse_cuda.rs`
+4096 元素 CPU 对照通过。CSE 只复用表达式，不做 tiling 或寄存器压力模型。
 
 ### 三值 GEMV PTX
 
