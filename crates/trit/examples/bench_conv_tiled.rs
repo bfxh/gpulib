@@ -89,10 +89,20 @@ fn main() {
         spec.lower_ptx_tiled("conv_tiled").expect("tiled"),
         "conv_tiled",
     );
+    let vec4 = compile(
+        &dev,
+        spec.lower_ptx_tiled_vec4("conv_vec4").expect("vec4"),
+        "conv_vec4",
+    );
 
     let total = (spec.cout * out_plane) as u32;
     let naive_groups = [total.div_ceil(256), 1, 1];
     let tiled_groups = [(spec.w / 16) as u32, (spec.h / 16) as u32, spec.cout as u32];
+    let vec4_groups = [
+        (spec.w / 16) as u32,
+        (spec.h / 16) as u32,
+        (spec.cout / 4) as u32,
+    ];
     let buffers = [bi, bw, bs, bb, bga, bgb, bo];
 
     let naive_time = bench(
@@ -109,16 +119,26 @@ fn main() {
         },
         3,
     );
+    let vec4_time = bench(
+        || {
+            dev.dispatch(vec4, &buffers, vec4_groups).expect("vec4 dispatch");
+            dev.sync().expect("vec4 sync");
+        },
+        3,
+    );
 
     println!(
-        "conv {}x{} cout={} cin={}: naive {:.3} ms, tiled {:.3} ms, tiled/naive {:.2}×",
+        "conv {}x{} cout={} cin={}: naive {:.3} ms, tiled {:.3} ms, vec4 {:.3} ms | tiled/naive {:.2}×, vec4/naive {:.2}×, vec4/tiled {:.2}×",
         spec.h,
         spec.w,
         spec.cout,
         spec.cin,
         naive_time * 1e3,
         tiled_time * 1e3,
+        vec4_time * 1e3,
         naive_time / tiled_time,
+        naive_time / vec4_time,
+        tiled_time / vec4_time,
     );
 
     for b in [bi, bw, bs, bb, bga, bgb, bo] {

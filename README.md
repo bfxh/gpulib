@@ -162,8 +162,10 @@ let ptx = expr.lower_ptx("fused_add3", 3)?;
 `max((acc*scale+bias)*ga+gb, 0)` 全部在一个 PTX kernel 里。
 `lower_ptx` 是一线程一输出像素的 naive 版；`lower_ptx_tiled` 用 16×16 输出 tile，
 把输入 tile 和当前输出通道的权重搬进 shared memory。要求 `h/w` 是 16 的倍数。
+`lower_ptx_tiled_vec4` 再进一步：一个 block 同时处理 4 个输出通道，64 个像素线程
+各算 4 个连续输出，共 256 线程；要求 `cout` 是 4 的倍数。
 `cargo test -p gpulib-trit --test conv_fusion_cuda` 做 CPU 对照；
-`cargo run --release -p gpulib-trit --example bench_conv_tiled` 对照 naive/tiled。
+`cargo run --release -p gpulib-trit --example bench_conv_tiled` 对照 naive/tiled/vec4。
 
 ## 多后端：每厂商一条独立路径
 

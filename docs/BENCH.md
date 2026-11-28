@@ -616,17 +616,24 @@ q8 输出走 `lower_ptx_q8`（`cvt.rni.s32.f32` + clamp + `st.global.s8`），
 
 两个版本：
 
-| 版本 | 映射 | 输入复用 |
+| 版本 | 映射 | 输入/权重复用 |
 |---|---|---|
 | `lower_ptx` | 一线程一个输出像素 | 每线程直接读全局，naive |
-| `lower_ptx_tiled` | 16×16 输出 tile，一个 block 一个输出通道 | 输入 tile + 该通道权重进 shared memory |
+| `lower_ptx_tiled` | 16×16 tile，一个 block 一个输出通道 | 输入 tile + 该通道权重进 shared |
+| `lower_ptx_tiled_vec4` | 16×16 tile，一个 block 4 个输出通道；每线程 4 个连续像素 | 输入 tile 共享给 4 oc；权重每 4 像素复用一次 |
 
-`tests/conv_fusion_cuda.rs` 覆盖 naive、tiled cin=4、tiled cin=8 三种 CPU 对照。
-`bench_conv_tiled` 在 `h=w=128, cout=8, cin=16` 上：
+`tests/conv_fusion_cuda.rs` 覆盖 naive、tiled cin=4、tiled cin=8、vec4 cin=4、
+vec4 cin=8/cout=8 五种 CPU 对照。
+`bench_conv_tiled` 在 `h=w=128, cout=8, cin=16` 上曾测得：
 
 | naive | tiled | tiled/naive |
 |---:|---:|---:|
 | 0.069 ms | 0.040 ms | **1.73×** |
+
+vec4 版按 shared-load 口径，每输出从 288 次（144 输入 + 144 权重）降到 180 次
+（144 输入 + 36 权重），并减少 4× 线程数；但本轮实测时 GPU 被外部进程占满
+（约 7.6 GB 显存 / 100% 利用率），所有内核都出现 ~3.8 ms 固定提交开销，
+vec4 的倍数不可信，等 GPU 空闲后用同一 `bench_conv_tiled` 补测。
 
 tiled 版仍然是一线程一个输出像素、没有向量化；它只证明 shared-memory 复用
 能把这个 naive 卷积链拉回来一截，不是最终性能内核。

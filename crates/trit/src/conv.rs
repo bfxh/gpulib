@@ -1,10 +1,14 @@
 //! 2x 上采样 3×3 conv + scale/bias + affine + ReLU 的 PTX lowering。
 //!
-//! 两个版本：
+//! 三个版本：
 //! - `lower_ptx`：一线程一输出像素，直接读全局内存，正确性基线；
 //! - `lower_ptx_tiled`：16×16 输出 tile，一个 block 一个输出通道，输入 tile
 //!   和该通道权重先搬进 shared memory。128×128 / cout=8 / cin=16 上比 naive
-//!   快 **1.73×**，但仍是标量线程映射，没有向量化。
+//!   快 **1.73×**；
+//! - `lower_ptx_tiled_vec4`：一个 block 4 个输出通道，64 个像素线程各算 4 个
+//!   连续输出；输入 tile 在 4 个 oc 间复用，权重复用 4 像素。
+//!
+//! 都还是标量线程映射，没有做更宽的向量化。
 //!
 //! 权重布局与 `kernels/conv_tiled.wgsl` 一致：
 //! - `wgt` 是 packed i8，每 4 个权重一个 u32；
@@ -316,6 +320,322 @@ DONE:\n\
         Ok(ptx)
     }
 
+    /// 生成 vec4 tiled PTX：16×16 输出 tile，一个 block 同时处理 4 个输出通道；
+    /// 64 个像素线程各算 4 个连续输出，另外 4 个 oc 组共享同一份输入 tile。
+    ///
+    /// 约束：`h` / `w` 是 16 的倍数，`cout` 是 4 的倍数；shared memory 不超过 48 KB。
+    /// 每线程 4 个 f32 累加器，权重复用 4 像素，block 级输入复用 4 个 oc。
+    pub fn lower_ptx_tiled_vec4(&self, entry: &str) -> Result<String> {
+        if !valid_ident(entry) {
+            return Err(Error::Invalid(format!(
+                "PTX entry 名非法：{entry}（只允许字母/数字/下划线）"
+            )));
+        }
+        self.validate()?;
+        if self.h % 16 != 0 || self.w % 16 != 0 {
+            return Err(Error::Invalid(format!(
+                "vec4 tiled conv 要求 h/w 是 16 的倍数：h={}, w={}",
+                self.h, self.w
+            )));
+        }
+        if self.cout % 4 != 0 {
+            return Err(Error::Invalid(format!(
+                "vec4 tiled conv 要求 cout 是 4 的倍数：cout={}",
+                self.cout
+            )));
+        }
+
+        const TIN: usize = 10;
+        const TILE_IN: usize = TIN * TIN;
+        let ih = self.h / 2;
+        let iw = self.w / 2;
+        let words = self.words();
+        let cin9 = self.cin * 9;
+        let total_in = self.cin * TILE_IN;
+        let total_w = 4 * cin9;
+        let shared_in_bytes = total_in * 4;
+        let shared_w_bytes = total_w * 4;
+        if shared_in_bytes + shared_w_bytes > 48 * 1024 {
+            return Err(Error::Invalid(format!(
+                "vec4 tiled conv shared memory 超限：{} + {} bytes",
+                shared_in_bytes, shared_w_bytes
+            )));
+        }
+
+        let mut load_in = String::new();
+        writeln!(
+            load_in,
+            "    mov.u32 %rI, %tid.x;\n\
+V_LOAD_IN:\n\
+    setp.ge.u32 %p1, %rI, {total_in};\n\
+    @%p1 bra V_LOAD_IN_END;\n\
+    div.u32 %rC, %rI, {tile_in};\n\
+    rem.u32 %rRem, %rI, {tile_in};\n\
+    div.u32 %rR, %rRem, {tin};\n\
+    rem.u32 %rCC, %rRem, {tin};\n\
+    mov.s32 %sC, %rC;\n\
+    mov.s32 %sR, %rR;\n\
+    mov.s32 %sCC, %rCC;\n\
+    add.s32 %sGY, %sBy, %sR;\n\
+    add.s32 %sGX, %sBx, %sCC;\n\
+    setp.lt.s32 %p1, %sGY, 0;\n\
+    @%p1 bra V_LOAD_IN_ZERO;\n\
+    setp.ge.s32 %p1, %sGY, {ih};\n\
+    @%p1 bra V_LOAD_IN_ZERO;\n\
+    setp.lt.s32 %p1, %sGX, 0;\n\
+    @%p1 bra V_LOAD_IN_ZERO;\n\
+    setp.ge.s32 %p1, %sGX, {iw};\n\
+    @%p1 bra V_LOAD_IN_ZERO;\n\
+    mul.lo.s32 %sIdx, %sC, {in_plane};\n\
+    mul.lo.s32 %sTmp, %sGY, {iw};\n\
+    add.s32 %sIdx, %sIdx, %sTmp;\n\
+    add.s32 %sIdx, %sIdx, %sGX;\n\
+    mov.u32 %rIdx, %sIdx;\n\
+    mul.wide.u32 %rdOff, %rIdx, 4;\n\
+    add.u64 %rdTmp, %rd1, %rdOff;\n\
+    ld.global.f32 %fV, [%rdTmp];\n\
+    bra V_LOAD_IN_STORE;\n\
+V_LOAD_IN_ZERO:\n\
+    mov.f32 %fV, 0f00000000;\n\
+V_LOAD_IN_STORE:\n\
+    mul.lo.s32 %sIdx, %sC, {tile_in};\n\
+    mul.lo.s32 %sTmp, %sR, {tin};\n\
+    add.s32 %sIdx, %sIdx, %sTmp;\n\
+    add.s32 %sIdx, %sIdx, %sCC;\n\
+    mov.u32 %rIdx, %sIdx;\n\
+    mul.wide.u32 %rdOff, %rIdx, 4;\n\
+    add.u64 %rdTmp, %rdSIn, %rdOff;\n\
+    st.shared.f32 [%rdTmp], %fV;\n\
+    add.u32 %rI, %rI, 256;\n\
+    bra V_LOAD_IN;\n\
+V_LOAD_IN_END:\n",
+            total_in = total_in,
+            tile_in = TILE_IN,
+            tin = TIN,
+            ih = ih,
+            iw = iw,
+            in_plane = ih * iw,
+        )
+        .expect("写入 vec4 tiled input load");
+
+        let mut load_w = String::new();
+        writeln!(
+            load_w,
+            "    mov.u32 %rI, %tid.x;\n\
+V_LOAD_W:\n\
+    setp.ge.u32 %p1, %rI, {total_w};\n\
+    @%p1 bra V_LOAD_W_END;\n\
+    div.u32 %rOcLocal, %rI, {cin9};\n\
+    rem.u32 %rK, %rI, {cin9};\n\
+    div.u32 %rWordOff, %rK, 4;\n\
+    rem.u32 %rShiftN, %rK, 4;\n\
+    shl.b32 %rShift, %rShiftN, 3;\n\
+    mov.u32 %rOc, %ctaid.z;\n\
+    shl.b32 %rOc, %rOc, 2;\n\
+    add.u32 %rOc, %rOc, %rOcLocal;\n\
+    mul.lo.u32 %rWordIdx, %rOc, {words};\n\
+    add.u32 %rWordIdx, %rWordIdx, %rWordOff;\n\
+    mul.wide.u32 %rdOff, %rWordIdx, 4;\n\
+    add.u64 %rdTmp, %rd2, %rdOff;\n\
+    ld.global.u32 %rWord, [%rdTmp];\n\
+    bfe.s32 %sW, %rWord, %rShift, 8;\n\
+    cvt.rn.f32.s32 %fW, %sW;\n\
+    mul.lo.u32 %rIdx, %rI, 4;\n\
+    mul.wide.u32 %rdOff, %rIdx, 1;\n\
+    add.u64 %rdTmp, %rdSW, %rdOff;\n\
+    st.shared.f32 [%rdTmp], %fW;\n\
+    add.u32 %rI, %rI, 256;\n\
+    bra V_LOAD_W;\n\
+V_LOAD_W_END:\n",
+            total_w = total_w,
+            cin9 = cin9,
+            words = words,
+        )
+        .expect("写入 vec4 tiled weight load");
+
+        let mut compute = String::new();
+        for c in 0..self.cin {
+            for ky in 0..3 {
+                for kx in 0..3 {
+                    let tap = ky * 3 + kx;
+                    writeln!(
+                        compute,
+                        "    mul.lo.u32 %rTmp, %rOcLocal, {cin9};\n\
+    add.u32 %rTmp, %rTmp, {w_idx};\n\
+    mul.wide.u32 %rdOff, %rTmp, 4;\n\
+    add.u64 %rdTmp, %rdSW, %rdOff;\n\
+    ld.shared.f32 %fW, [%rdTmp];\n",
+                        cin9 = cin9,
+                        w_idx = c * 9 + tap,
+                    )
+                    .expect("写入 vec4 weight load");
+                    for j in 0..4 {
+                        writeln!(
+                            compute,
+                            "    mul.lo.u32 %rTmp, %rR{ky}, {tin};\n\
+    add.u32 %rIdx, %rTmp, %rC{kx}{j};\n\
+    add.u32 %rIdx, %rIdx, {c_base};\n\
+    mul.wide.u32 %rdOff, %rIdx, 4;\n\
+    add.u64 %rdTmp, %rdSIn, %rdOff;\n\
+    ld.shared.f32 %fA, [%rdTmp];\n\
+    fma.rn.f32 %fAcc{j}, %fA, %fW, %fAcc{j};\n",
+                            ky = ky,
+                            kx = kx,
+                            j = j,
+                            tin = TIN,
+                            c_base = c * TILE_IN,
+                        )
+                        .expect("写入 vec4 compute");
+                    }
+                }
+            }
+        }
+
+        let mut epilogue = String::new();
+        for j in 0..4 {
+            writeln!(
+                epilogue,
+                "    mov.f32 %fT, %fAcc{j};\n\
+    mul.f32 %fT, %fT, %fScale;\n\
+    add.f32 %fT, %fT, %fBias;\n\
+    mul.f32 %fT, %fT, %fGa;\n\
+    add.f32 %fT, %fT, %fGb;\n\
+    max.f32 %fT, %fT, 0f00000000;\n\
+    st.global.f32 [%rdTmp], %fT;\n\
+    add.u64 %rdTmp, %rdTmp, 4;\n",
+                j = j
+            )
+            .expect("写入 vec4 epilogue");
+        }
+
+        let ptx = format!(
+            ".version 8.0\n\
+.target sm_80\n\
+.address_size 64\n\n\
+.visible .entry {entry}(\n\
+    .param .u64 inp,\n\
+    .param .u64 wgt,\n\
+    .param .u64 scale,\n\
+    .param .u64 bias,\n\
+    .param .u64 ga,\n\
+    .param .u64 gb,\n\
+    .param .u64 out\n\
+)\n\
+{{\n\
+    .reg .pred %p1;\n\
+    .reg .u32 %rI, %rC, %rR, %rCC, %rRem, %rTmp, %rIdx, %rWordOff, %rShiftN, %rShift,\n\
+        %rWordIdx, %rWord, %rOc, %rOcLocal, %rK, %rOy0, %rOx0, %rPy, %rPx0, %rY, %rX0,\n\
+        %rOut, %rR0, %rR1, %rR2,\n\
+        %rC00, %rC01, %rC02, %rC03, %rC10, %rC11, %rC12, %rC13,\n\
+        %rC20, %rC21, %rC22, %rC23;\n\
+    .reg .s32 %sC, %sR, %sCC, %sGY, %sGX, %sIdx, %sTmp, %sBy, %sBx, %sW;\n\
+    .reg .u64 %rd1, %rd2, %rd3, %rd4, %rd5, %rd6, %rd7, %rdSIn, %rdSW, %rdOff, %rdTmp;\n\
+    .reg .f32 %fV, %fA, %fW, %fT, %fScale, %fBias, %fGa, %fGb,\n\
+        %fAcc0, %fAcc1, %fAcc2, %fAcc3;\n\n\
+    .shared .align 4 .b8 s_in[{shared_in_bytes}];\n\
+    .shared .align 4 .b8 s_w[{shared_w_bytes}];\n\n\
+    ld.param.u64 %rd1, [inp];\n\
+    ld.param.u64 %rd2, [wgt];\n\
+    ld.param.u64 %rd3, [scale];\n\
+    ld.param.u64 %rd4, [bias];\n\
+    ld.param.u64 %rd5, [ga];\n\
+    ld.param.u64 %rd6, [gb];\n\
+    ld.param.u64 %rd7, [out];\n\
+    mov.u64 %rdSIn, s_in;\n\
+    mov.u64 %rdSW, s_w;\n\
+    mov.u32 %rOy0, %ctaid.y;\n\
+    shl.b32 %rOy0, %rOy0, 4;\n\
+    mov.u32 %rOx0, %ctaid.x;\n\
+    shl.b32 %rOx0, %rOx0, 4;\n\
+    shr.u32 %rTmp, %rOy0, 1;\n\
+    sub.s32 %sBy, %rTmp, 1;\n\
+    shr.u32 %rTmp, %rOx0, 1;\n\
+    sub.s32 %sBx, %rTmp, 1;\n\n\
+    mov.u32 %rPy, %tid.x;\n\
+    and.b32 %rPy, %rPy, 63;\n\
+    shr.u32 %rPy, %rPy, 2;\n\
+    mov.u32 %rPx0, %tid.x;\n\
+    and.b32 %rPx0, %rPx0, 3;\n\
+    shl.b32 %rPx0, %rPx0, 2;\n\
+    add.u32 %rR0, %rPy, 1;\n\
+    shr.u32 %rR0, %rR0, 1;\n\
+    add.u32 %rR1, %rPy, 2;\n\
+    shr.u32 %rR1, %rR1, 1;\n\
+    add.u32 %rR2, %rPy, 3;\n\
+    shr.u32 %rR2, %rR2, 1;\n\
+    add.u32 %rC00, %rPx0, 1;\n\
+    shr.u32 %rC00, %rC00, 1;\n\
+    add.u32 %rC01, %rPx0, 2;\n\
+    shr.u32 %rC01, %rC01, 1;\n\
+    add.u32 %rC02, %rPx0, 3;\n\
+    shr.u32 %rC02, %rC02, 1;\n\
+    add.u32 %rC03, %rPx0, 4;\n\
+    shr.u32 %rC03, %rC03, 1;\n\
+    add.u32 %rC10, %rPx0, 2;\n\
+    shr.u32 %rC10, %rC10, 1;\n\
+    add.u32 %rC11, %rPx0, 3;\n\
+    shr.u32 %rC11, %rC11, 1;\n\
+    add.u32 %rC12, %rPx0, 4;\n\
+    shr.u32 %rC12, %rC12, 1;\n\
+    add.u32 %rC13, %rPx0, 5;\n\
+    shr.u32 %rC13, %rC13, 1;\n\
+    add.u32 %rC20, %rPx0, 3;\n\
+    shr.u32 %rC20, %rC20, 1;\n\
+    add.u32 %rC21, %rPx0, 4;\n\
+    shr.u32 %rC21, %rC21, 1;\n\
+    add.u32 %rC22, %rPx0, 5;\n\
+    shr.u32 %rC22, %rC22, 1;\n\
+    add.u32 %rC23, %rPx0, 6;\n\
+    shr.u32 %rC23, %rC23, 1;\n\n\
+{load_in}\n\
+{load_w}\n\
+    bar.sync 0;\n\n\
+    mov.u32 %rOcLocal, %tid.x;\n\
+    shr.u32 %rOcLocal, %rOcLocal, 6;\n\
+    mov.u32 %rOc, %ctaid.z;\n\
+    shl.b32 %rOc, %rOc, 2;\n\
+    add.u32 %rOc, %rOc, %rOcLocal;\n\
+    mov.f32 %fAcc0, 0f00000000;\n\
+    mov.f32 %fAcc1, 0f00000000;\n\
+    mov.f32 %fAcc2, 0f00000000;\n\
+    mov.f32 %fAcc3, 0f00000000;\n\
+{compute}\n\
+    mov.u32 %rY, %rPy;\n\
+    add.u32 %rY, %rY, %rOy0;\n\
+    mov.u32 %rX0, %rPx0;\n\
+    add.u32 %rX0, %rX0, %rOx0;\n\
+    mul.lo.u32 %rOut, %rOc, {out_plane};\n\
+    mul.lo.u32 %rTmp, %rY, {w};\n\
+    add.u32 %rOut, %rOut, %rTmp;\n\
+    add.u32 %rOut, %rOut, %rX0;\n\n\
+    mul.wide.u32 %rdOff, %rOc, 4;\n\
+    add.u64 %rdTmp, %rd3, %rdOff;\n\
+    ld.global.f32 %fScale, [%rdTmp];\n\
+    add.u64 %rdTmp, %rd4, %rdOff;\n\
+    ld.global.f32 %fBias, [%rdTmp];\n\
+    add.u64 %rdTmp, %rd5, %rdOff;\n\
+    ld.global.f32 %fGa, [%rdTmp];\n\
+    add.u64 %rdTmp, %rd6, %rdOff;\n\
+    ld.global.f32 %fGb, [%rdTmp];\n\
+    mul.wide.u32 %rdOff, %rOut, 4;\n\
+    add.u64 %rdTmp, %rd7, %rdOff;\n\
+    {epilogue}\
+DONE:\n\
+    ret;\n\
+}}\n",
+            entry = entry,
+            shared_in_bytes = shared_in_bytes,
+            shared_w_bytes = shared_w_bytes,
+            load_in = load_in,
+            load_w = load_w,
+            compute = compute,
+            epilogue = epilogue,
+            out_plane = self.h * self.w,
+            w = self.w,
+        );
+        Ok(ptx)
+    }
+
     /// 生成 naive PTX：一个线程算一个输出像素，直接读全局内存。
     /// binding 顺序固定为 `inp, wgt, scale, bias, ga, gb, out`。
     pub fn lower_ptx(&self, entry: &str) -> Result<String> {
@@ -530,6 +850,29 @@ mod tests {
         let err = spec
             .lower_ptx_tiled("huge_tiled")
             .expect_err("shared memory 超限必须拒绝");
+        assert!(matches!(err, Error::Invalid(_)));
+    }
+
+    #[test]
+    fn vec4_requires_cout_multiple_of_four() {
+        let mut spec = tiny();
+        spec.cout = 6;
+        spec.h = 16;
+        spec.w = 16;
+        let err = spec
+            .lower_ptx_tiled_vec4("bad_vec4")
+            .expect_err("cout=6 必须拒绝");
+        assert!(matches!(err, Error::Invalid(_)));
+    }
+
+    #[test]
+    fn vec4_requires_multiple_of_16() {
+        let mut spec = tiny();
+        spec.h = 8;
+        spec.w = 8;
+        let err = spec
+            .lower_ptx_tiled_vec4("bad_vec4")
+            .expect_err("h=8 必须拒绝");
         assert!(matches!(err, Error::Invalid(_)));
     }
 }

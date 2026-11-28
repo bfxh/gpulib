@@ -28,7 +28,7 @@ fn pack_i8(vals: &[i8]) -> Vec<u32> {
         .collect()
 }
 
-fn check(spec: Conv2xFusedSpec, tiled: bool) {
+fn check(spec: Conv2xFusedSpec, mode: u8) {
     let dev = cuda();
     let ih = spec.h / 2;
     let iw = spec.w / 2;
@@ -52,16 +52,22 @@ fn check(spec: Conv2xFusedSpec, tiled: bool) {
     let ga: Vec<f32> = (0..spec.cout).map(|oc| 1.0 + oc as f32 * 0.05).collect();
     let gb: Vec<f32> = (0..spec.cout).map(|oc| -0.15 * oc as f32).collect();
 
-    let ptx = if tiled {
-        spec.lower_ptx_tiled("conv_bias_relu_tiled")
-            .expect("lower tiled conv")
-    } else {
-        spec.lower_ptx("conv_bias_relu").expect("lower conv")
-    };
-    let entry = if tiled {
-        "conv_bias_relu_tiled"
-    } else {
-        "conv_bias_relu"
+    let (ptx, entry) = match mode {
+        0 => (
+            spec.lower_ptx("conv_bias_relu").expect("lower conv"),
+            "conv_bias_relu",
+        ),
+        1 => (
+            spec.lower_ptx_tiled("conv_bias_relu_tiled")
+                .expect("lower tiled conv"),
+            "conv_bias_relu_tiled",
+        ),
+        2 => (
+            spec.lower_ptx_tiled_vec4("conv_bias_relu_vec4")
+                .expect("lower vec4 tiled conv"),
+            "conv_bias_relu_vec4",
+        ),
+        _ => unreachable!(),
     };
 
     let bi = dev.create_buffer(input.len() * 4).expect("input");
@@ -87,11 +93,14 @@ fn check(spec: Conv2xFusedSpec, tiled: bool) {
     };
     let pipe = dev.compile(&kernel).expect("compile conv");
 
-    let groups = if tiled {
-        [(spec.w / 16) as u32, (spec.h / 16) as u32, spec.cout as u32]
-    } else {
-        let total = (spec.cout * out_plane) as u32;
-        [total.div_ceil(256), 1, 1]
+    let groups = match mode {
+        0 => {
+            let total = (spec.cout * out_plane) as u32;
+            [total.div_ceil(256), 1, 1]
+        }
+        1 => [(spec.w / 16) as u32, (spec.h / 16) as u32, spec.cout as u32],
+        2 => [(spec.w / 16) as u32, (spec.h / 16) as u32, (spec.cout / 4) as u32],
+        _ => unreachable!(),
     };
     dev.dispatch(pipe, &[bi, bw, bs, bb, bga, bgb, bo], groups)
         .expect("dispatch conv");
@@ -118,7 +127,7 @@ fn check(spec: Conv2xFusedSpec, tiled: bool) {
                 let idx = oc * out_plane + y * spec.w + x;
                 assert!(
                     (got[idx] - expected).abs() <= 1e-3,
-                    "tiled={tiled} oc={oc} y={y} x={x}: got {}, expected {expected}",
+                    "mode={mode} oc={oc} y={y} x={x}: got {}, expected {expected}",
                     got[idx]
                 );
             }
@@ -135,7 +144,7 @@ fn conv_bias_relu_naive_matches_cpu() {
             h: 8,
             w: 8,
         },
-        false,
+        0,
     );
 }
 
@@ -148,7 +157,7 @@ fn conv_bias_relu_tiled_matches_cpu() {
             h: 32,
             w: 32,
         },
-        true,
+        1,
     );
 }
 
@@ -161,6 +170,32 @@ fn conv_bias_relu_tiled_cin8_matches_cpu() {
             h: 48,
             w: 48,
         },
-        true,
+        1,
+    );
+}
+
+#[test]
+fn conv_bias_relu_vec4_matches_cpu() {
+    check(
+        Conv2xFusedSpec {
+            cout: 4,
+            cin: 4,
+            h: 32,
+            w: 32,
+        },
+        2,
+    );
+}
+
+#[test]
+fn conv_bias_relu_vec4_cin8_cout8_matches_cpu() {
+    check(
+        Conv2xFusedSpec {
+            cout: 8,
+            cin: 8,
+            h: 32,
+            w: 32,
+        },
+        2,
     );
 }
