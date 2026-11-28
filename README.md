@@ -162,6 +162,8 @@ let ptx = expr.lower_ptx("fused_add3", 3)?;
 处理一行，lane 按 32 步长遍历 words，四次 `popc` 算点积，`shfl.sync.down`
 归约后由 lane0 写 `i32`。`m` / `words` 走 params buffer，不烧进 PTX；
 `cargo test -p gpulib-trit --test gemv_cuda` 用 67×4096 做 CPU 精确对照。
+`lower_ptx_epilogue` 由 lane0 写 `max(acc*scale[row]+bias[row], 0)` 的 f32，
+binding 增加到 8 个；同一测试文件覆盖 i32 与 f32 epilogue。
 `cargo run --release -p gpulib-trit --example bench_gemv` 量 launch 开销：
 1024/4096 行约 6.8/8.2 µs，16384 行 14.6 µs；小 shape 完全被 launch 盖住，
 这不是 GEMM 级吞吐。

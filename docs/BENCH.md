@@ -632,6 +632,12 @@ GPU 空闲、每档 100 次 launch + 一次 sync、取 3 组最好值：
 时才看到计算开始主导。这是 warp-per-row 原型，没有 tiling、bias/scale、
 多行 per block；不能当 GEMM 性能结论。
 
+`TritGemvSpec::lower_ptx_epilogue` 在 warp 归约后由 lane0 写
+`y = max(acc * scale[row] + bias[row], 0)` 的 f32；binding 为
+`wpos, wneg, xpos, xneg, params, scale, bias, y`，共 8 个 storage。
+`tests/gemv_cuda.rs` 的 i32 版和 f32 epilogue 版都用 67×4096 做 CPU
+精确对照，均通过；epilogue 没有单独基准。
+
 ### 三值 GEMM PTX
 
 `crates/trit/src/gemm.rs` 把 `Y[m][n] = Σ W[m][k] * X[k][n]` lowering 成
