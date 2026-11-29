@@ -3,7 +3,7 @@
 //! 这里不是新的手写 PTX 模板：shared 分配、tile 搬运、barrier、warp 归约
 //! 全部由 `ir` 的公开 API 表达，再由 `Kernel::to_ptx()` lowering。目前有
 //! shared-tile 三值 GEMM、warp-per-row 三值 GEMV（各含 f32 epilogue），
-//! 以及 naive / shared-tile / shared-tile+v4 写回的 2x 上采样 3×3 conv
+//! 以及 naive / shared-tile / vec4 写回 / vec4 pair 的 2x 上采样 3×3 conv
 //! （packed i8 权重 + affine/ReLU）。
 
 use crate::conv::Conv2xFusedSpec;
@@ -910,6 +910,296 @@ pub fn conv2x_tiled_vec4(entry: &str, spec: Conv2xFusedSpec) -> Kernel {
     let values = std::array::from_fn(|j| Expr::var(&format!("v{j}")));
     k.body
         .push(Stmt::vec_store4(Expr::param(6), out_idx, values, DType::F32));
+
+    k
+}
+
+/// vec4 conv 的 pair 版：一个 block 8 个输出通道、256 线程，
+/// 每线程算 4 个连续输出 × 2 个 oc；输入条带在两个 oc 之间复用，
+/// 两条 `st.global.v4.f32` 写回。
+///
+/// 约束：`cout % 8 == 0`、`h/w` 是 16 的倍数、`cin % 4 == 0`、shared ≤ 48 KB。
+pub fn conv2x_tiled_vec4_pair(entry: &str, spec: Conv2xFusedSpec) -> Kernel {
+    assert!(
+        spec.cout % 8 == 0 && spec.h % 16 == 0 && spec.w % 16 == 0,
+        "pair conv 要求 cout%8==0 且 h/w%16==0"
+    );
+    let ih = spec.h / 2;
+    let iw = spec.w / 2;
+    let words = spec.words();
+    let cin = spec.cin;
+    let per_oc = cin * 9;
+    let total_in = cin * 100;
+    let total_w = 8 * per_oc;
+    assert!(
+        (total_in + total_w) * 4 <= 48 * 1024,
+        "pair conv shared memory 超过 48 KB"
+    );
+
+    let mut k = Kernel::new(
+        entry,
+        &["inp", "wgt", "scale", "bias", "ga", "gb", "out"],
+        [256, 1, 1],
+    );
+    k.body.push(Stmt::shared("s_in", total_in * 4));
+    k.body.push(Stmt::shared("s_w", total_w * 4));
+
+    let oc_base = Expr::block_z().shl(Expr::u32(3));
+    k.body.push(Stmt::let_("oc_base", oc_base));
+
+    let load_in = {
+        let i = Expr::var("i");
+        let c = i.clone().div(Expr::u32(100));
+        let rem = i.rem(Expr::u32(100));
+        let r = rem.clone().div(Expr::u32(10));
+        let cc = rem.rem(Expr::u32(10));
+        let gy1 = Expr::block_y().shl(Expr::u32(3)).add(r.clone());
+        let gx1 = Expr::block_x().shl(Expr::u32(3)).add(cc.clone());
+        let sidx = c
+            .clone()
+            .mul(Expr::u32(100))
+            .add(r.clone().mul(Expr::u32(10)))
+            .add(cc.clone());
+        vec![
+            Stmt::let_("lc", c.clone()),
+            Stmt::let_("lr", r),
+            Stmt::let_("lcc", cc),
+            Stmt::let_("gy1", gy1.clone()),
+            Stmt::let_("gx1", gx1.clone()),
+            Stmt::var("lval", DType::F32, Expr::f32(0.0)),
+            Stmt::if_(
+                gy1.clone().ge(Expr::u32(1)),
+                vec![Stmt::if_(
+                    gy1.lt(Expr::u32((ih + 1) as u32)),
+                    vec![Stmt::if_(
+                        gx1.clone().ge(Expr::u32(1)),
+                        vec![Stmt::if_(
+                            gx1.lt(Expr::u32((iw + 1) as u32)),
+                            vec![Stmt::assign(
+                                "lval",
+                                Expr::load(
+                                    Expr::param(0),
+                                    c.mul(Expr::u32((ih * iw) as u32))
+                                        .add(
+                                            Expr::var("gy1")
+                                                .sub(Expr::u32(1))
+                                                .mul(Expr::u32(iw as u32)),
+                                        )
+                                        .add(Expr::var("gx1").sub(Expr::u32(1))),
+                                    DType::F32,
+                                ),
+                            )],
+                        )],
+                    )],
+                )],
+            ),
+            Stmt::shared_store("s_in", sidx, Expr::var("lval"), DType::F32),
+        ]
+    };
+    k.body.push(Stmt::for_step(
+        "i",
+        Expr::thread_x(),
+        Expr::u32(total_in as u32),
+        Expr::u32(256),
+        load_in,
+    ));
+
+    let load_w = {
+        let j = Expr::var("j");
+        let ocl = j.clone().div(Expr::u32(per_oc as u32));
+        let kk = j.clone().rem(Expr::u32(per_oc as u32));
+        let word = kk.clone().div(Expr::u32(4));
+        let shift = kk.rem(Expr::u32(4)).shl(Expr::u32(3));
+        vec![
+            Stmt::let_("ocl", ocl.clone()),
+            Stmt::let_(
+                "wval",
+                Expr::load(
+                    Expr::param(1),
+                    Expr::var("oc_base")
+                        .add(ocl)
+                        .mul(Expr::u32(words as u32))
+                        .add(word),
+                    DType::U32,
+                )
+                .bfe_s32(shift, 8)
+                .to_f32(),
+            ),
+            Stmt::shared_store("s_w", j, Expr::var("wval"), DType::F32),
+        ]
+    };
+    k.body.push(Stmt::for_step(
+        "j",
+        Expr::thread_x(),
+        Expr::u32(total_w as u32),
+        Expr::u32(256),
+        load_w,
+    ));
+    k.body.push(Stmt::Barrier);
+
+    let tid = Expr::thread_x();
+    let ocg = tid.clone().shr(Expr::u32(6));
+    let pix = tid.and(Expr::u32(63));
+    let py = pix.clone().shr(Expr::u32(2));
+    let pxg = pix.and(Expr::u32(3));
+    let ox0 = pxg.clone().shl(Expr::u32(2));
+    k.body.push(Stmt::let_("ocg", ocg.clone()));
+    k.body.push(Stmt::let_("py", py));
+    k.body.push(Stmt::let_("pxg", pxg.clone()));
+    k.body.push(Stmt::let_("ox0", ox0.clone()));
+    k.body.push(Stmt::let_(
+        "oc0",
+        Expr::var("oc_base").add(ocg.mul(Expr::u32(2))),
+    ));
+    k.body.push(Stmt::let_(
+        "oc1",
+        Expr::var("oc0").add(Expr::u32(1)),
+    ));
+    for j in 0..4 {
+        k.body.push(Stmt::var(
+            &format!("acc0_{j}"),
+            DType::F32,
+            Expr::f32(0.0),
+        ));
+        k.body.push(Stmt::var(
+            &format!("acc1_{j}"),
+            DType::F32,
+            Expr::f32(0.0),
+        ));
+    }
+
+    let strip_body = {
+        let c = Expr::var("c");
+        let ky = Expr::var("ky");
+        let ir = Expr::var("py")
+            .add(ky.clone())
+            .add(Expr::u32(1))
+            .shr(Expr::u32(1));
+        let in_base = c
+            .clone()
+            .mul(Expr::u32(100))
+            .add(ir.mul(Expr::u32(10)))
+            .add(Expr::var("pxg").mul(Expr::u32(2)));
+
+        let mut body = vec![
+            Stmt::let_("in_base", in_base.clone()),
+            Stmt::shared_vec_load2("iv", "s_in", in_base.clone(), DType::F32),
+            Stmt::shared_vec_load2(
+                "iw",
+                "s_in",
+                in_base.add(Expr::u32(2)),
+                DType::F32,
+            ),
+        ];
+
+        for kx in 0..3 {
+            let w_idx0 = Expr::var("ocg")
+                .mul(Expr::u32((2 * per_oc) as u32))
+                .add(c.clone().mul(Expr::u32(9)))
+                .add(ky.clone().mul(Expr::u32(3)))
+                .add(Expr::u32(kx as u32));
+            body.push(Stmt::let_("w_idx0", w_idx0.clone()));
+            body.push(Stmt::let_(
+                "w0",
+                Expr::shared_load("s_w", w_idx0, DType::F32),
+            ));
+            body.push(Stmt::let_(
+                "w_idx1",
+                Expr::var("w_idx0").add(Expr::u32(per_oc as u32)),
+            ));
+            body.push(Stmt::let_(
+                "w1",
+                Expr::shared_load("s_w", Expr::var("w_idx1"), DType::F32),
+            ));
+            for j in 0..4 {
+                let off = ((j + kx + 1) >> 1) as usize;
+                let strip = if off < 2 {
+                    Expr::var(&format!("iv{off}"))
+                } else {
+                    Expr::var(&format!("iw{}", off - 2))
+                };
+                body.push(Stmt::assign(
+                    &format!("acc0_{j}"),
+                    Expr::var(&format!("acc0_{j}"))
+                        .add(strip.clone().mul(Expr::var("w0"))),
+                ));
+                body.push(Stmt::assign(
+                    &format!("acc1_{j}"),
+                    Expr::var(&format!("acc1_{j}"))
+                        .add(strip.mul(Expr::var("w1"))),
+                ));
+            }
+        }
+        body
+    };
+
+    k.body.push(Stmt::for_(
+        "c",
+        Expr::u32(0),
+        Expr::u32(cin as u32),
+        vec![Stmt::for_(
+            "ky",
+            Expr::u32(0),
+            Expr::u32(3),
+            strip_body,
+        )],
+    ));
+
+    let oy = Expr::block_y()
+        .shl(Expr::u32(4))
+        .add(Expr::var("py"));
+    let ox = Expr::block_x()
+        .shl(Expr::u32(4))
+        .add(ox0);
+    let out_idx0 = Expr::var("oc0")
+        .mul(Expr::u32((spec.h * spec.w) as u32))
+        .add(oy.mul(Expr::u32(spec.w as u32)))
+        .add(ox);
+    k.body.push(Stmt::let_("out_idx0", out_idx0));
+    k.body.push(Stmt::let_(
+        "out_idx1",
+        Expr::var("out_idx0").add(Expr::u32((spec.h * spec.w) as u32)),
+    ));
+
+    for o in 0..2 {
+        k.body.push(Stmt::let_(
+            &format!("scale{o}"),
+            Expr::load(Expr::param(2), Expr::var(&format!("oc{o}")), DType::F32),
+        ));
+        k.body.push(Stmt::let_(
+            &format!("bias{o}"),
+            Expr::load(Expr::param(3), Expr::var(&format!("oc{o}")), DType::F32),
+        ));
+        k.body.push(Stmt::let_(
+            &format!("ga{o}"),
+            Expr::load(Expr::param(4), Expr::var(&format!("oc{o}")), DType::F32),
+        ));
+        k.body.push(Stmt::let_(
+            &format!("gb{o}"),
+            Expr::load(Expr::param(5), Expr::var(&format!("oc{o}")), DType::F32),
+        ));
+        for j in 0..4 {
+            k.body.push(Stmt::let_(
+                &format!("v{o}_{j}"),
+                Expr::var(&format!("acc{o}_{j}"))
+                    .mul(Expr::var(&format!("scale{o}")))
+                    .add(Expr::var(&format!("bias{o}")))
+                    .mul(Expr::var(&format!("ga{o}")))
+                    .add(Expr::var(&format!("gb{o}")))
+                    .max(Expr::f32(0.0)),
+            ));
+        }
+    }
+
+    for o in 0..2 {
+        let values = std::array::from_fn(|j| Expr::var(&format!("v{o}_{j}")));
+        k.body.push(Stmt::vec_store4(
+            Expr::param(6),
+            Expr::var(&format!("out_idx{o}")),
+            values,
+            DType::F32,
+        ));
+    }
 
     k
 }

@@ -48,7 +48,10 @@ conv 也接了最小版本：`programs::conv2x_naive()` 用 `For` 遍历 `cin/ky
 像素线程各算 4 个连续输出；每个 `c/ky` 用两次 `ld.shared.v2.f32` 把
 4 元素输入条带装进 `iv0..3`，`kx` 在 Rust 侧展开后复用条带，最后
 `st.global.v4.f32` 写回。`tests/ir_conv_tiled_vec4_cuda.rs` 用
-`8×4×16×16` 与 CPU 一致。它仍没有 pair / batch，也没有性能数字。
+`8×4×16×16` 与 CPU 一致。`programs::conv2x_tiled_vec4_pair()` 再把
+8 oc/block、256 线程、每线程 4 输出 × 2 oc 做出来，条带同时服务两个
+输出通道，两条 `st.global.v4` 写回；`tests/ir_conv_tiled_vec4_pair_cuda.rs`
+用 `16×4×16×16` 与 CPU 一致。它们仍没有 batch，也没有性能数字。
 
 ## L2 用法
 
@@ -146,6 +149,9 @@ k.body.push(Stmt::if_(lane.eq(Expr::u32(0)), vec![/* store */]));
 - `tests/ir_conv_tiled_vec4_cuda.rs`：`programs::conv2x_tiled_vec4()` 一个 block
   4 个输出通道、每线程 4 个连续输出，`st.global.v4.f32` 写回，`8×4×16×16`
   与 CPU 一致；
+- `tests/ir_conv_tiled_vec4_pair_cuda.rs`：`programs::conv2x_tiled_vec4_pair()`
+  8 oc/block、每线程 4 输出 × 2 oc，条带跨两个 oc 复用，两条 v4 store，
+  `16×4×16×16` 与 CPU 一致；
 - `tests/ir_vec_cuda.rs`：手写 IR 用 `vec_load4` / `vec_store4` 生成
   `ld.global.v4.f32` / `st.global.v4.f32` 的 vector_add，4096 个 f32 与 CPU 一致；
 - 这几条路径都由 `ir` 模块生成 PTX，不调用 `gemm.rs` / `fusion.rs` 的模板。
@@ -170,8 +176,8 @@ k.body.push(Stmt::if_(lane.eq(Expr::u32(0)), vec![/* store */]));
    `row/col`、shared 偏移、搬运循环收进 `BlockedLayout` / `SharedTile` 推导；
 2. **向量化 shared/global 访问**：conv 已用 `ld.shared.v2` 条带和
    `st.global.v4` 写回；下一步把 `v4` 用到 GEMM 搬运/写回，再谈自动向量化；
-3. **用 IR 重写 conv**：conv 的输入 tile + 权重 tile 比 GEMM 更能验证
-   layout / 边界处理；
+3. **conv batch**：pair 已经用 IR 复刻，下一步把 batch-major 的 z 维映射
+   （`batch * cout/8 + oc_block`）加进 IR，验证跨 batch 的复用；
 4. **GEMV 多行/block**：现在仍是 warp-per-row、launch-bound，IR 已能表达
    `shfl`，下一步把多行映射也收进 `programs` / layout；
 5. **L4 图执行**：`TritGraph` 做 buffer 规划和 epilogue 融合；
