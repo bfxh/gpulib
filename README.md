@@ -179,9 +179,11 @@ warp-per-row GEMV（67×4096，i32 与 f32 两条），
 `tests/ir_conv_cuda.rs` 用 `programs::conv2x_naive` 生成 packed i8 权重的
 naive 2x 3×3 conv（4×4×8×8），`tests/ir_conv_tiled_cuda.rs` 用
 `programs::conv2x_tiled` 把输入 tile 和权重搬进 shared（4×4×16×16），
+`programs::conv2x_tiled_vec4` 再让每线程算 4 个连续输出并用
+`st.global.v4.f32` 写回（8×4×16×16），
 `tests/ir_vec_cuda.rs` 用 IR 的 `vec_load4` / `vec_store4` 生成
 `ld.global.v4.f32` / `st.global.v4.f32` 的 vector_add，
-十条都与 CPU 一致。
+十一条都与 CPU 一致。
 设计边界和下一步见 [`docs/IR.md`](docs/IR.md)。
 
 `crates/trit/src/gemv.rs` 是三值 GEMV：W/x 都是 pos/neg 双位平面，一个 warp

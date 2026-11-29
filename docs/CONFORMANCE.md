@@ -86,14 +86,14 @@ pwsh scripts/conformance.ps1
   "backend": "trit",
   "git": "8344ce3",
   "cargo": "cargo 1.99.0",
-  "tests": 51,
+  "tests": 52,
   "passed": true,
   "log": "target/conformance-trit.log",
   "finished_at": "2026-11-29T..."
 }
 ```
 
-当前 Trit 51 项 = 18 个 lowering 单元测试 + 1 个 fusion_cuda + 2 个 fusion_q8_cuda + 1 个 fusion_cse_cuda + 1 个 fusion_ir_cuda + 8 个 conv_fusion_cuda + 1 个 conv_chain_cuda + 3 个原有 dot 测试 + 2 个 gemv_cuda + 2 个 gemm_cuda + 2 个 gemm_epilogue_cuda + 10 个 ir_cuda（ir_add_cuda / ir_gemm_cuda / ir_shared_cuda / ir_shared_gemm_cuda / ir_shared_gemm_epilogue_cuda / ir_gemv_cuda 的 i32 + epilogue / ir_conv_cuda / ir_conv_tiled_cuda / ir_vec_cuda）。
+当前 Trit 52 项 = 18 个 lowering 单元测试 + 1 个 fusion_cuda + 2 个 fusion_q8_cuda + 1 个 fusion_cse_cuda + 1 个 fusion_ir_cuda + 8 个 conv_fusion_cuda + 1 个 conv_chain_cuda + 3 个原有 dot 测试 + 2 个 gemv_cuda + 2 个 gemm_cuda + 2 个 gemm_epilogue_cuda + 11 个 ir_cuda（ir_add_cuda / ir_gemm_cuda / ir_shared_cuda / ir_shared_gemm_cuda / ir_shared_gemm_epilogue_cuda / ir_gemv_cuda 的 i32 + epilogue / ir_conv_cuda / ir_conv_tiled_cuda / ir_conv_tiled_vec4_cuda / ir_vec_cuda）。
 
 ## 后续
 

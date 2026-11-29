@@ -44,7 +44,10 @@ conv 也接了最小版本：`programs::conv2x_naive()` 用 `For` 遍历 `cin/ky
 `4×4×8×8` 与 CPU 逐元素一致。`programs::conv2x_tiled()` 再把
 `cin×10×10` 输入 tile 和单通道权重搬进 shared，`barrier` 后算
 16×16 输出 tile；`tests/ir_conv_tiled_cuda.rs` 用 `4×4×16×16` 与 CPU 一致。
-它仍是标量线程映射，没有 vec4 / pair / batch。
+`programs::conv2x_tiled_vec4()` 再进一步：一个 block 4 个输出通道，64 个
+像素线程各算 4 个连续输出，最后用 `st.global.v4.f32` 写回；
+`tests/ir_conv_tiled_vec4_cuda.rs` 用 `8×4×16×16` 与 CPU 一致。
+它仍是标量 shared load、没有 pair / batch，也没有性能数字。
 
 ## L2 用法
 
@@ -137,6 +140,9 @@ k.body.push(Stmt::if_(lane.eq(Expr::u32(0)), vec![/* store */]));
   `cin/ky/kx` 循环和 affine/ReLU 的 naive conv，`4×4×8×8` 与 CPU 一致；
 - `tests/ir_conv_tiled_cuda.rs`：`programs::conv2x_tiled()` 用 shared 输入 tile
   + shared 权重 + `barrier` 生成 16×16 输出 tile，`4×4×16×16` 与 CPU 一致；
+- `tests/ir_conv_tiled_vec4_cuda.rs`：`programs::conv2x_tiled_vec4()` 一个 block
+  4 个输出通道、每线程 4 个连续输出，`st.global.v4.f32` 写回，`8×4×16×16`
+  与 CPU 一致；
 - `tests/ir_vec_cuda.rs`：手写 IR 用 `vec_load4` / `vec_store4` 生成
   `ld.global.v4.f32` / `st.global.v4.f32` 的 vector_add，4096 个 f32 与 CPU 一致；
 - 这几条路径都由 `ir` 模块生成 PTX，不调用 `gemm.rs` / `fusion.rs` 的模板。
@@ -148,7 +154,8 @@ k.body.push(Stmt::if_(lane.eq(Expr::u32(0)), vec![/* store */]));
 - shared 只有静态数组、`ld.shared` / `st.shared` / `bar.sync`；没有 swizzle、
   bank-conflict 消除、动态 shared 分配、异步 copy / cp.async；
 - warp 只有 `shfl.down`；没有 `shfl.bfly`、`vote`、`ballot`、`match`；
-- 有显式 `v4` 全局/shared load/store，但 `programs` 还没用上，也没有自动向量化；
+- 有显式 `v4` 全局/shared load/store，但 `programs` 只用了 conv 的 v4 写回，
+  GEMM 和 shared 搬运还没用，也没有自动向量化；
 - 没有 tensor core / MMA / TMA；
 - 没有自动 schedule / autotune；
 - 没有和 MLIR 互操作；如果以后要接，建议把 L2/L3 导出成 MLIR，而不是
@@ -158,8 +165,8 @@ k.body.push(Stmt::if_(lane.eq(Expr::u32(0)), vec![/* store */]));
 
 1. **L3 layout inference**：把 `programs::ternary_gemm_shared` 里手写的
    `row/col`、shared 偏移、搬运循环收进 `BlockedLayout` / `SharedTile` 推导；
-2. **向量化 shared/global 访问**：IR 已有显式 `v4` load/store，下一步把它用到
-   GEMM/conv 的搬运和写回，先把 IR shared GEMM 打到接近手写 `lower_ptx_shared`；
+2. **向量化 shared/global 访问**：conv 已用 `st.global.v4` 写回；下一步把
+   `v4` 用到 GEMM 搬运/写回和 conv 的 shared 输入条带，再谈自动向量化；
 3. **用 IR 重写 conv**：conv 的输入 tile + 权重 tile 比 GEMM 更能验证
    layout / 边界处理；
 4. **GEMV 多行/block**：现在仍是 warp-per-row、launch-bound，IR 已能表达
