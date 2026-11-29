@@ -41,7 +41,10 @@ q8 输出和 CSE 仍只在原有手写路径里，尚未迁到 SIMT IR。
 conv 也接了最小版本：`programs::conv2x_naive()` 用 `For` 遍历 `cin/ky/kx`、
 `div/rem` 从一维输出下标反解 `oc/oy/ox`、`bfe.s32` 解 packed i8 权重，
 再做 `max((acc*scale+bias)*ga+gb,0)`。`tests/ir_conv_cuda.rs` 用
-`4×4×8×8` 与 CPU 逐元素一致。它仍是 naive 全局读，没有 shared tile。
+`4×4×8×8` 与 CPU 逐元素一致。`programs::conv2x_tiled()` 再把
+`cin×10×10` 输入 tile 和单通道权重搬进 shared，`barrier` 后算
+16×16 输出 tile；`tests/ir_conv_tiled_cuda.rs` 用 `4×4×16×16` 与 CPU 一致。
+它仍是标量线程映射，没有 vec4 / pair / batch。
 
 ## L2 用法
 
@@ -116,6 +119,8 @@ k.body.push(Stmt::if_(lane.eq(Expr::u32(0)), vec![/* store */]));
   `(a+b+c)*c` 先降成 SIMT IR 再出 PTX，4096 个 f32 与 CPU 一致；
 - `tests/ir_conv_cuda.rs`：`programs::conv2x_naive()` 生成 packed i8 权重、
   `cin/ky/kx` 循环和 affine/ReLU 的 naive conv，`4×4×8×8` 与 CPU 一致；
+- `tests/ir_conv_tiled_cuda.rs`：`programs::conv2x_tiled()` 用 shared 输入 tile
+  + shared 权重 + `barrier` 生成 16×16 输出 tile，`4×4×16×16` 与 CPU 一致；
 - 这几条路径都由 `ir` 模块生成 PTX，不调用 `gemm.rs` / `fusion.rs` 的模板。
 
 ## 当前明确没做

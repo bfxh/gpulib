@@ -87,6 +87,9 @@ impl Expr {
     pub fn block_y() -> Self {
         Expr::BlockY
     }
+    pub fn block_z() -> Self {
+        Expr::BlockZ
+    }
     pub fn thread_x() -> Self {
         Expr::ThreadX
     }
