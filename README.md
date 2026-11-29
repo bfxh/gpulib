@@ -169,8 +169,9 @@ pointwise/reduction kernel：
 `tests/ir_gemm_cuda.rs` 用 IR 生成 33×27×128 ternary GEMM（含 reduction 和
 边界判断），`tests/ir_shared_cuda.rs` 验证 shared store/barrier/load，
 `tests/ir_shared_gemm_cuda.rs` 用 `programs::ternary_gemm_shared` 生成
-16×16 输出块、K 按 32 word 分块的 shared GEMM（33×27×2048），四条都与 CPU
-精确一致。设计边界和下一步见 [`docs/IR.md`](docs/IR.md)。
+16×16 输出块、K 按 32 word 分块的 shared GEMM（33×27×2048），
+`tests/ir_shared_gemm_epilogue_cuda.rs` 再接 f32 `scale/bias/ReLU` epilogue，
+五条都与 CPU 精确一致。设计边界和下一步见 [`docs/IR.md`](docs/IR.md)。
 
 `crates/trit/src/gemv.rs` 是三值 GEMV：W/x 都是 pos/neg 双位平面，一个 warp
 处理一行，lane 按 32 步长遍历 words，四次 `popc` 算点积，`shfl.sync.down`

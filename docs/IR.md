@@ -79,6 +79,9 @@ let v = Expr::shared_load("tile", idx, DType::U32);
 - `tests/ir_shared_gemm_cuda.rs`：`programs::ternary_gemm_shared` 生成
   16×16 输出块、K 按 32 word 分块的 shared GEMM，33×27×2048（两个 chunk）
   与 CPU 逐元素精确一致；
+- `tests/ir_shared_gemm_epilogue_cuda.rs`：同一 tile 路径接
+  `max(acc * scale[row] + bias[row], 0)` 的 f32 epilogue，33×27×2048 与 CPU
+  在 1e-4 内一致；
 - 这几条路径都由 `ir` 模块生成 PTX，不调用 `gemm.rs` / `fusion.rs` 的模板。
 
 ## 当前明确没做

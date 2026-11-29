@@ -54,6 +54,7 @@ pub enum Expr {
     Shr(Box<Expr>, Box<Expr>),
     Shl(Box<Expr>, Box<Expr>),
     Popc(Box<Expr>),
+    I32ToF32(Box<Expr>),
     Max(Box<Expr>, Box<Expr>),
     Lt(Box<Expr>, Box<Expr>),
     Ge(Box<Expr>, Box<Expr>),
@@ -121,6 +122,9 @@ impl Expr {
     }
     pub fn popc(self) -> Self {
         Expr::Popc(Box::new(self))
+    }
+    pub fn to_f32(self) -> Self {
+        Expr::I32ToF32(Box::new(self))
     }
     pub fn max(self, rhs: Expr) -> Self {
         Expr::Max(Box::new(self), Box::new(rhs))
@@ -668,6 +672,15 @@ impl Emitter {
                 self.line(format!("    popc.b32 {out}, {};", a.reg));
                 Ok(Val {
                     dtype: DType::I32,
+                    reg: out,
+                })
+            }
+            Expr::I32ToF32(a) => {
+                let a = self.expect(a, DType::I32)?;
+                let out = self.new_f();
+                self.line(format!("    cvt.rn.f32.s32 {out}, {};", a.reg));
+                Ok(Val {
+                    dtype: DType::F32,
                     reg: out,
                 })
             }

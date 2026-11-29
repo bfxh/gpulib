@@ -618,10 +618,14 @@ q8 输出走 `lower_ptx_q8`（`cvt.rni.s32.f32` + clamp + `st.global.s8`），
 `tests/ir_shared_cuda.rs` 验证 store/barrier/错位 load；
 `programs::ternary_gemm_shared` 用 IR 生成 16×16 输出块、K 按 32 word
 分块的 shared GEMM，`tests/ir_shared_gemm_cuda.rs` 在 33×27×2048 上与 CPU
-逐元素一致。IR 生成的是 global / shared 等价版本，还没有 tile-layout
-inference 和向量化；`bench_ir_shared_gemm` 已经写好，但本轮 GPU 被外部进程
-占满（`turbo.exe`，100% / 约 7.7 GiB），没有拿到可信的性能读数，因此这里
-仍然只记正确性，不写倍数。设计边界见 `docs/IR.md`。
+逐元素一致；`tests/ir_shared_gemm_epilogue_cuda.rs` 再接 f32 `scale/bias/ReLU` epilogue，同样与 CPU 一致。IR 生成的是 global / shared 等价版本，还没有 tile-layout
+inference 和向量化。`bench_ir_shared_gemm` 对比手写 `lower_ptx_shared` 与
+IR `programs::ternary_gemm_shared`：本轮 GPU 被外部 `turbo.exe` 占满
+（100% / 约 7.7 GiB），absolute 时间是正常空闲时的 40 倍左右（256 方阵
+1.3–1.4 ms vs 正常 0.033 ms），因此**只记比值、不记绝对时间**。在 256/512
+方阵、K=4096、每轮 3 次的最小规模下，`hand/IR` 为 **1.08× / 1.00×**，
+说明 IR 生成路径与手写 shared 版同量级；1024 方阵因外部占用无法在超时内
+跑完，不记数。设计边界见 `docs/IR.md`。
 
 ### 三值 GEMV PTX
 

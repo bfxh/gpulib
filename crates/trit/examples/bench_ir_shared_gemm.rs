@@ -33,9 +33,16 @@ fn bench(dev: &CudaDevice, pipe: gpulib_core::PipelineId, m: usize, n: usize, k:
     dev.dispatch(pipe, &bufs, groups).expect("warmup");
     dev.sync().expect("warmup sync");
 
-    let reps = if m >= 1024 { 20 } else { 50 };
+    let reps = std::env::var("GPULIB_BENCH_REPS")
+        .ok()
+        .and_then(|v| v.parse::<usize>().ok())
+        .unwrap_or(if m >= 1024 { 20 } else { 50 });
+    let rounds = std::env::var("GPULIB_BENCH_ROUNDS")
+        .ok()
+        .and_then(|v| v.parse::<usize>().ok())
+        .unwrap_or(3);
     let mut best = f64::INFINITY;
-    for _ in 0..3 {
+    for _ in 0..rounds {
         let start = Instant::now();
         for _ in 0..reps {
             dev.dispatch(pipe, &bufs, groups).expect("dispatch");

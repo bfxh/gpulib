@@ -11,11 +11,27 @@ use crate::ir::{DType, Expr, Kernel, Stmt};
 /// 约束与手写 `lower_ptx_shared` 一致：`k % 1024 == 0`、`m/n` 任意。
 /// binding 顺序：`wpos,wneg,xpos,xneg,params,y`，params 为 `[m,n,words]`。
 pub fn ternary_gemm_shared(entry: &str) -> Kernel {
-    let mut k = Kernel::new(
-        entry,
-        &["wpos", "wneg", "xpos", "xneg", "params", "y"],
-        [16, 16, 1],
-    );
+    gemm_shared_impl(entry, false)
+}
+
+/// 与 `ternary_gemm_shared` 同一套 tile 搬运，输出走
+/// `max(acc * scale[row] + bias[row], 0)` 的 f32 epilogue。
+///
+/// binding 顺序：`wpos,wneg,xpos,xneg,params,scale,bias,y`；
+/// `scale` / `bias` 长度均为 `m`。
+pub fn ternary_gemm_shared_epilogue(entry: &str) -> Kernel {
+    gemm_shared_impl(entry, true)
+}
+
+fn gemm_shared_impl(entry: &str, epilogue: bool) -> Kernel {
+    let params: Vec<&str> = if epilogue {
+        vec![
+            "wpos", "wneg", "xpos", "xneg", "params", "scale", "bias", "y",
+        ]
+    } else {
+        vec!["wpos", "wneg", "xpos", "xneg", "params", "y"]
+    };
+    let mut k = Kernel::new(entry, &params, [16, 16, 1]);
 
     k.body.push(Stmt::shared("swp", 16 * 33 * 4));
     k.body.push(Stmt::shared("swn", 16 * 33 * 4));
@@ -130,17 +146,21 @@ pub fn ternary_gemm_shared(entry: &str) -> Kernel {
     let ocol = Expr::var("bc").add(Expr::thread_x());
     let y_off = orow.clone().mul(Expr::var("n")).add(ocol.clone());
 
+    let out_stmt = if epilogue {
+        let row = orow.clone();
+        let value = Expr::var("acc")
+            .to_f32()
+            .mul(Expr::load(Expr::param(5), row.clone(), DType::F32))
+            .add(Expr::load(Expr::param(6), row, DType::F32))
+            .max(Expr::f32(0.0));
+        Stmt::store(Expr::param(7), y_off, value, DType::F32)
+    } else {
+        Stmt::store(Expr::param(5), y_off, Expr::var("acc"), DType::I32)
+    };
+
     k.body.push(Stmt::if_(
         orow.lt(Expr::var("m")),
-        vec![Stmt::if_(
-            ocol.lt(Expr::var("n")),
-            vec![Stmt::store(
-                Expr::param(5),
-                y_off,
-                Expr::var("acc"),
-                DType::I32,
-            )],
-        )],
+        vec![Stmt::if_(ocol.lt(Expr::var("n")), vec![out_stmt])],
     ));
 
     k
