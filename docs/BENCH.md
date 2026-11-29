@@ -618,7 +618,7 @@ q8 输出走 `lower_ptx_q8`（`cvt.rni.s32.f32` + clamp + `st.global.s8`），
 `tests/ir_shared_cuda.rs` 验证 store/barrier/错位 load；
 `programs::ternary_gemm_shared` 用 IR 生成 16×16 输出块、K 按 32 word
 分块的 shared GEMM，`tests/ir_shared_gemm_cuda.rs` 在 33×27×2048 上与 CPU
-逐元素一致；`tests/ir_shared_gemm_epilogue_cuda.rs` 再接 f32 `scale/bias/ReLU` epilogue，同样与 CPU 一致。IR 生成的是 global / shared 等价版本，还没有 tile-layout
+逐元素一致；`tests/ir_shared_gemm_epilogue_cuda.rs` 再接 f32 `scale/bias/ReLU` epilogue，同样与 CPU 一致。`tests/ir_gemv_cuda.rs` 用 IR 的 `for_step` / `shfl.down` / `eq` 生成 warp-per-row GEMV，67×4096 的 i32 与 f32 两条路径都与 CPU 一致。IR 生成的是 global / shared 等价版本，还没有 tile-layout
 inference 和向量化。`bench_ir_shared_gemm` 对比手写 `lower_ptx_shared` 与
 IR `programs::ternary_gemm_shared`：本轮 GPU 被外部 `turbo.exe` 占满
 （100% / 约 7.7 GiB），absolute 时间是正常空闲时的 40 倍左右（256 方阵

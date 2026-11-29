@@ -23,13 +23,15 @@
 | 层 | 类比 | 内容 | 状态 |
 |---|---|---|---|
 | L1 元素级融合 | TTIR 的子集 | `Add/Sub/Mul/Relu` 表达式树、q8、CSE | 已落地 |
-| L2 SIMT IR | 接近 LLVM/PTX 前端 | block/thread、循环、if、全局/共享 load/store、静态 shared 数组、`barrier`、U32/I32/F32、`and`/`shr`/`shl`/`popc`/`max`/比较 | 已落地（shared 最小版） |
+| L2 SIMT IR | 接近 LLVM/PTX 前端 | block/thread、循环（含步长）、if、全局/共享 load/store、静态 shared 数组、`barrier`、warp `shfl.down`、U32/I32/F32、`and`/`shr`/`shl`/`popc`/`max`/比较 | 已落地（shared + warp 最小版） |
 | L3 Tile IR | TritonGPU IR / TileLang | tile 值、blocked layout、layout conversion、swizzle、自动搬运 | **部分**：shared tile 已能由 IR 表达，layout 仍由调用方写 |
 | L4 图执行 | 运行时 | 多 op DAG、buffer 规划、epilogue 融合、Graph capture | 未做 |
 
 L2 不是“通用张量编译器”的终点，但它让后续的 L3 有地方落：shared tile
 已经可以只在 IR 里写 `Stmt::shared` / `SharedStore` / `Barrier` / `SharedLoad`，
 `programs::ternary_gemm_shared` 就是这么生成 shared GEMM 的，没有新的字符串模板。
+`programs::ternary_gemv` 则用 `ForStep`（步长 32）、`shfl_down` 和 `Eq` 生成
+warp-per-row GEMV，同样没有手写 PTX。
 
 ## L2 用法
 
@@ -69,6 +71,22 @@ let v = Expr::shared_load("tile", idx, DType::U32);
 - `Stmt::Barrier` 生成 `bar.sync 0`；
 - 没有 swizzle、动态 shared 分配和自动 bank-conflict 处理。
 
+warp 级：
+
+```rust
+k.body.push(Stmt::for_step(
+    "i", lane, words, Expr::u32(32),
+    vec![/* ... */],
+));
+let sh = Expr::var("acc").shfl_down(Expr::u32(16));
+k.body.push(Stmt::assign("acc", Expr::var("acc").add(sh)));
+k.body.push(Stmt::if_(lane.eq(Expr::u32(0)), vec![/* store */]));
+```
+
+- `for_step` 只有 U32 归纳变量和显式步长；
+- `shfl_down` 只支持 I32/U32，生成 `shfl.sync.down.b32`；
+- `eq` 生成 `setp.eq.u32`，返回 Bool，可直接给 `Stmt::if_`。
+
 ## 已验证
 
 - `tests/ir_add_cuda.rs`：IR 生成 vector_add，4096 个 f32 与 CPU 一致；
@@ -82,6 +100,8 @@ let v = Expr::shared_load("tile", idx, DType::U32);
 - `tests/ir_shared_gemm_epilogue_cuda.rs`：同一 tile 路径接
   `max(acc * scale[row] + bias[row], 0)` 的 f32 epilogue，33×27×2048 与 CPU
   在 1e-4 内一致；
+- `tests/ir_gemv_cuda.rs`：`programs::ternary_gemv` / `_epilogue` 生成
+  warp-per-row GEMV，67×4096 的 i32 与 f32 输出都与 CPU 一致（f32 容差 1e-3）；
 - 这几条路径都由 `ir` 模块生成 PTX，不调用 `gemm.rs` / `fusion.rs` 的模板。
 
 ## 当前明确没做
@@ -90,6 +110,7 @@ let v = Expr::shared_load("tile", idx, DType::U32);
   shared tile 的搬运循环、33 word 跨步也由 `programs` 手写；
 - shared 只有静态数组、`ld.shared` / `st.shared` / `bar.sync`；没有 swizzle、
   bank-conflict 消除、动态 shared 分配、异步 copy / cp.async；
+- warp 只有 `shfl.down`；没有 `shfl.bfly`、`vote`、`ballot`、`match`；
 - 没有 vectorized load/store、tensor core / MMA / TMA；
 - 没有自动 schedule / autotune；
 - 没有和 MLIR 互操作；如果以后要接，建议把 L2/L3 导出成 MLIR，而不是
@@ -103,5 +124,7 @@ let v = Expr::shared_load("tile", idx, DType::U32);
    GEMM 的 shared 版打到接近手写 `lower_ptx_shared`；
 3. **用 IR 重写 conv**：conv 的输入 tile + 权重 tile 比 GEMM 更能验证
    layout / 边界处理；
-4. **L4 图执行**：`TritGraph` 做 buffer 规划和 epilogue 融合；
-5. **外部 baseline**：在这之前先加 cuBLAS 对照，否则只知道自己比自己快。
+4. **GEMV 多行/block**：现在仍是 warp-per-row、launch-bound，IR 已能表达
+   `shfl`，下一步把多行映射也收进 `programs` / layout；
+5. **L4 图执行**：`TritGraph` 做 buffer 规划和 epilogue 融合；
+6. **外部 baseline**：在这之前先加 cuBLAS 对照，否则只知道自己比自己快。

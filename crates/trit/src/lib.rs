@@ -8,7 +8,8 @@
 //! 一个 CUDA PTX kernel（可选 q8 输出），并支持可选 CSE。`ir` 模块是更底层的
 //! 通用 SIMT IR：显式 block/thread 映射、循环、全局/共享 load/store、整数/浮点
 //! 表达式，可生成任意 pointwise/reduction kernel，不再为每个 op 手写 PTX。
-//! `programs` 用 `ir` 组装具体程序，目前有 shared-tile 三值 GEMM。
+//! `programs` 用 `ir` 组装具体程序：shared-tile 三值 GEMM、warp-per-row
+//! 三值 GEMV，均有 i32 / f32 epilogue 版本。
 //! `conv` 模块把 2x 上采样 3×3 conv + bias/affine/ReLU 的 epilogue 放进同一份 PTX：naive 版
 //! 一线程一输出，tiled 版用 16×16 tile + shared memory 复用输入，vec4 版一个
 //! block 处理 4 个 oc、每线程 4 个连续像素。`gemv` 模块把三值矩阵乘向量

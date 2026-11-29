@@ -1,8 +1,8 @@
 //! 用通用 SIMT IR 组装具体程序。
 //!
-//! 这里不是新的手写 PTX 模板：shared 分配、tile 搬运、barrier、归约全部由
-//! `ir` 的公开 API 表达，再由 `Kernel::to_ptx()` lowering。目前只有三值
-//! GEMM 的 shared 版本，用来证明 IR 能承载带 shared tile 的 kernel。
+//! 这里不是新的手写 PTX 模板：shared 分配、tile 搬运、barrier、warp 归约
+//! 全部由 `ir` 的公开 API 表达，再由 `Kernel::to_ptx()` lowering。目前有
+//! shared-tile 三值 GEMM 和 warp-per-row 三值 GEMV（各含 f32 epilogue）。
 
 use crate::ir::{DType, Expr, Kernel, Stmt};
 
@@ -162,6 +162,106 @@ fn gemm_shared_impl(entry: &str, epilogue: bool) -> Kernel {
         orow.lt(Expr::var("m")),
         vec![Stmt::if_(ocol.lt(Expr::var("n")), vec![out_stmt])],
     ));
+
+    k
+}
+
+/// 三值 GEMV：一个 warp 处理一行，lane 按 32 word 步长遍历，
+/// `shfl.sync.down` 归约后由 lane0 写 `i32`。
+///
+/// binding 顺序：`wpos,wneg,xpos,xneg,params,y`；params 为 `[m,words]`；
+/// workgroup 256（8 warps），grid 为 `ceil(m/8)`。
+pub fn ternary_gemv(entry: &str) -> Kernel {
+    gemv_impl(entry, false)
+}
+
+/// 与 `ternary_gemv` 同一套 warp 归约，lane0 写
+/// `max(acc * scale[row] + bias[row], 0)` 的 f32。
+///
+/// binding 顺序：`wpos,wneg,xpos,xneg,params,scale,bias,y`；
+/// `scale` / `bias` 长度均为 `m`。
+pub fn ternary_gemv_epilogue(entry: &str) -> Kernel {
+    gemv_impl(entry, true)
+}
+
+fn gemv_impl(entry: &str, epilogue: bool) -> Kernel {
+    let params: Vec<&str> = if epilogue {
+        vec![
+            "wpos", "wneg", "xpos", "xneg", "params", "scale", "bias", "y",
+        ]
+    } else {
+        vec!["wpos", "wneg", "xpos", "xneg", "params", "y"]
+    };
+    let mut k = Kernel::new(entry, &params, [256, 1, 1]);
+
+    let m = Expr::load(Expr::param(4), Expr::u32(0), DType::U32);
+    let words = Expr::load(Expr::param(4), Expr::u32(1), DType::U32);
+    let tid = Expr::thread_x();
+    let lane = tid.clone().and(Expr::u32(31));
+    let warp = tid.shr(Expr::u32(5));
+    let row = Expr::block_x().shl(Expr::u32(3)).add(warp);
+
+    k.body.push(Stmt::let_("m", m.clone()));
+    k.body.push(Stmt::let_("words", words.clone()));
+    k.body.push(Stmt::let_("lane", lane.clone()));
+    k.body.push(Stmt::let_("row", row.clone()));
+    k.body.push(Stmt::var("acc", DType::I32, Expr::i32(0)));
+
+    let loop_body = {
+        let base = Expr::var("row").mul(Expr::var("words"));
+        let woff = base.add(Expr::var("i"));
+        vec![
+            Stmt::let_("wp", Expr::load(Expr::param(0), woff.clone(), DType::U32)),
+            Stmt::let_("wn", Expr::load(Expr::param(1), woff, DType::U32)),
+            Stmt::let_("xp", Expr::load(Expr::param(2), Expr::var("i"), DType::U32)),
+            Stmt::let_("xn", Expr::load(Expr::param(3), Expr::var("i"), DType::U32)),
+            Stmt::assign(
+                "acc",
+                Expr::var("acc")
+                    .add(Expr::popc(Expr::var("wp").and(Expr::var("xp"))))
+                    .add(Expr::popc(Expr::var("wn").and(Expr::var("xn"))))
+                    .sub(Expr::popc(Expr::var("wp").and(Expr::var("xn"))))
+                    .sub(Expr::popc(Expr::var("wn").and(Expr::var("xp")))),
+            ),
+        ]
+    };
+
+    let mut inner = vec![Stmt::for_step(
+        "i",
+        Expr::var("lane"),
+        Expr::var("words"),
+        Expr::u32(32),
+        loop_body,
+    )];
+    for (name, delta) in [("s16", 16), ("s8", 8), ("s4", 4), ("s2", 2), ("s1", 1)] {
+        inner.push(Stmt::let_(
+            name,
+            Expr::var("acc").shfl_down(Expr::u32(delta)),
+        ));
+        inner.push(Stmt::assign("acc", Expr::var("acc").add(Expr::var(name))));
+    }
+
+    let out_stmt = if epilogue {
+        let value = Expr::var("acc")
+            .to_f32()
+            .mul(Expr::load(Expr::param(5), Expr::var("row"), DType::F32))
+            .add(Expr::load(Expr::param(6), Expr::var("row"), DType::F32))
+            .max(Expr::f32(0.0));
+        Stmt::store(Expr::param(7), Expr::var("row"), value, DType::F32)
+    } else {
+        Stmt::store(
+            Expr::param(5),
+            Expr::var("row"),
+            Expr::var("acc"),
+            DType::I32,
+        )
+    };
+    inner.push(Stmt::if_(
+        Expr::var("lane").eq(Expr::u32(0)),
+        vec![out_stmt],
+    ));
+
+    k.body.push(Stmt::if_(row.lt(Expr::var("m")), inner));
 
     k
 }

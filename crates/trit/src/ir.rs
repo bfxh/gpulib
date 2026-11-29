@@ -55,9 +55,11 @@ pub enum Expr {
     Shl(Box<Expr>, Box<Expr>),
     Popc(Box<Expr>),
     I32ToF32(Box<Expr>),
+    ShflDown(Box<Expr>, Box<Expr>),
     Max(Box<Expr>, Box<Expr>),
     Lt(Box<Expr>, Box<Expr>),
     Ge(Box<Expr>, Box<Expr>),
+    Eq(Box<Expr>, Box<Expr>),
 }
 
 impl Expr {
@@ -126,6 +128,9 @@ impl Expr {
     pub fn to_f32(self) -> Self {
         Expr::I32ToF32(Box::new(self))
     }
+    pub fn shfl_down(self, delta: Expr) -> Self {
+        Expr::ShflDown(Box::new(self), Box::new(delta))
+    }
     pub fn max(self, rhs: Expr) -> Self {
         Expr::Max(Box::new(self), Box::new(rhs))
     }
@@ -134,6 +139,9 @@ impl Expr {
     }
     pub fn ge(self, rhs: Expr) -> Self {
         Expr::Ge(Box::new(self), Box::new(rhs))
+    }
+    pub fn eq(self, rhs: Expr) -> Self {
+        Expr::Eq(Box::new(self), Box::new(rhs))
     }
 }
 
@@ -172,6 +180,13 @@ pub enum Stmt {
         var: String,
         start: Expr,
         end: Expr,
+        body: Vec<Stmt>,
+    },
+    ForStep {
+        var: String,
+        start: Expr,
+        end: Expr,
+        step: Expr,
         body: Vec<Stmt>,
     },
     If {
@@ -228,6 +243,15 @@ impl Stmt {
             var: var.to_string(),
             start,
             end,
+            body,
+        }
+    }
+    pub fn for_step(var: &str, start: Expr, end: Expr, step: Expr, body: Vec<Stmt>) -> Self {
+        Stmt::ForStep {
+            var: var.to_string(),
+            start,
+            end,
+            step,
             body,
         }
     }
@@ -300,7 +324,9 @@ fn collect_shared(stmts: &[Stmt]) -> Result<HashMap<String, usize>> {
                         return Err(Error::Invalid(format!("shared 重复声明：{name}")));
                     }
                 }
-                Stmt::For { body, .. } | Stmt::If { body, .. } => walk(body, out)?,
+                Stmt::For { body, .. } | Stmt::ForStep { body, .. } | Stmt::If { body, .. } => {
+                    walk(body, out)?
+                }
                 _ => {}
             }
         }
@@ -516,6 +542,38 @@ impl Emitter {
                 self.line(format!("    bra L{head};"));
                 self.line(format!("L{done}:"));
             }
+            Stmt::ForStep {
+                var,
+                start,
+                end,
+                step,
+                body,
+            } => {
+                let start = self.expect(start, DType::U32)?;
+                let end = self.expect(end, DType::U32)?;
+                let step = self.expect(step, DType::U32)?;
+                let loop_reg = self.new_r();
+                let head = self.new_label();
+                let done = self.new_label();
+                self.line(format!("    mov.u32 {loop_reg}, {};", start.reg));
+                self.line(format!("L{head}:"));
+                let pred = self.new_p();
+                self.line(format!("    setp.ge.u32 {pred}, {loop_reg}, {};", end.reg));
+                self.line(format!("    @{pred} bra L{done};"));
+                self.env.insert(
+                    var.clone(),
+                    Val {
+                        dtype: DType::U32,
+                        reg: loop_reg.clone(),
+                    },
+                );
+                for s in body {
+                    self.emit_stmt(s)?;
+                }
+                self.line(format!("    add.u32 {loop_reg}, {loop_reg}, {};", step.reg));
+                self.line(format!("    bra L{head};"));
+                self.line(format!("L{done}:"));
+            }
             Stmt::If { cond, body } => {
                 let pred = self.expect(cond, DType::Bool)?;
                 let end = self.new_label();
@@ -684,6 +742,25 @@ impl Emitter {
                     reg: out,
                 })
             }
+            Expr::ShflDown(value, delta) => {
+                let value = self.emit_expr(value)?;
+                let delta = self.expect(delta, DType::U32)?;
+                if !matches!(value.dtype, DType::I32 | DType::U32) {
+                    return Err(Error::Invalid(format!(
+                        "shfl.down 只支持 I32/U32，收到 {:?}",
+                        value.dtype
+                    )));
+                }
+                let out = self.new_reg(value.dtype);
+                self.line(format!(
+                    "    shfl.sync.down.b32 {out}, {}, {}, 0x1f, 0xffffffff;",
+                    value.reg, delta.reg
+                ));
+                Ok(Val {
+                    dtype: value.dtype,
+                    reg: out,
+                })
+            }
             Expr::Max(a, b) => {
                 let a = self.expect(a, DType::F32)?;
                 let b = self.expect(b, DType::F32)?;
@@ -696,6 +773,7 @@ impl Emitter {
             }
             Expr::Lt(a, b) => self.cmp(a, b, "lt"),
             Expr::Ge(a, b) => self.cmp(a, b, "ge"),
+            Expr::Eq(a, b) => self.cmp(a, b, "eq"),
         }
     }
 
