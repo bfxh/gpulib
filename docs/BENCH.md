@@ -610,6 +610,9 @@ q8 输出走 `lower_ptx_q8`（`cvt.rni.s32.f32` + clamp + `st.global.s8`），
 `lower_ptx_cse` / `lower_ptx_q8_cse` 用结构 key 缓存重复子表达式；
 `(a+b)*(a+b)+c` 的全局 load 从 5 条降到 3 条，`tests/fusion_cse_cuda.rs`
 4096 元素 CPU 对照通过。CSE 只复用表达式，不做 tiling 或寄存器压力模型。
+`lower_ptx_via_ir` 把同一棵表达式树先降成 SIMT IR 再出 PTX；
+`tests/fusion_ir_cuda.rs` 用 `(a+b+c)*c` 做 4096 元素 CPU 对照，验证 L1→L2
+组合路径。q8 和 CSE 还没有迁到 SIMT IR。
 
 通用 SIMT IR（`crates/trit/src/ir.rs`）不再为单个 op 拼 PTX：
 `tests/ir_add_cuda.rs` 用 IR 生成 4096 元素 vector_add，

@@ -157,6 +157,8 @@ let ptx = expr.lower_ptx("fused_add3", 3)?;
 验收：`cargo test -p gpulib-trit --test fusion_cuda`（4096 元素 CPU 对照）。
 `lower_ptx_q8` 生成 q8 输出（`clamp(round(x/scale)+zp, -128, 127)`），
 `cargo test -p gpulib-trit --test fusion_q8_cuda` 对照 i8 结果。
+`lower_ptx_via_ir` 把同一棵表达式树先降成通用 SIMT IR 再出 PTX，
+`cargo test -p gpulib-trit --test fusion_ir_cuda` 用 `(a+b+c)*c` 做 4096 元素对照。
 `lower_ptx_cse` / `lower_ptx_q8_cse` 对输入和重复子表达式做 CSE：
 `(a+b)*(a+b)+c` 的全局 load 从 5 条降到 3 条；
 `fusion_cse_cuda` 4096 元素 CPU 对照通过。

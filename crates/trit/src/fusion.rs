@@ -9,6 +9,7 @@
 //! - 输出一个 storage buffer，n 通过 uniform buffer 传入（与现有 CUDA 后端一致）；
 //! - 默认不做 CSE / tiling；`lower_ptx_cse` / `lower_ptx_q8_cse` 可选做公共子表达式消除。
 
+use crate::ir;
 use gpulib_core::{Error, Result};
 use std::collections::HashMap;
 use std::fmt::Write;
@@ -90,6 +91,44 @@ impl ElementwiseExpr {
         self.lower_with_output(entry, inputs, Output::F32, false)
     }
 
+    /// 先 lowering 成通用 SIMT IR，再由 `ir::Kernel::to_ptx()` 生成 PTX。
+    ///
+    /// 和 `lower_ptx` 输出等价，区别是表达式树先变成 `ir::Expr` / `Stmt`，
+    /// 不再由 `fusion` 自己拼 PTX。CSE 仍只在手写路径里做。
+    pub fn lower_ptx_via_ir(&self, entry: &str, inputs: usize) -> Result<String> {
+        self.lower_simt_ir(entry, inputs)?.to_ptx()
+    }
+
+    /// 把元素级表达式树 lowering 成通用 SIMT IR kernel。
+    pub fn lower_simt_ir(&self, entry: &str, inputs: usize) -> Result<ir::Kernel> {
+        self.validate(inputs)?;
+        let mut names: Vec<String> = (0..inputs).map(|i| format!("in{i}")).collect();
+        names.push("out".to_string());
+        names.push("n".to_string());
+        let refs: Vec<&str> = names.iter().map(|s| s.as_str()).collect();
+        let mut k = ir::Kernel::new(entry, &refs, [256, 1, 1]);
+
+        let idx = ir::Expr::block_x()
+            .mul(ir::Expr::u32(256))
+            .add(ir::Expr::thread_x());
+        let n = ir::Expr::load(
+            ir::Expr::param(inputs + 1),
+            ir::Expr::u32(0),
+            ir::DType::U32,
+        );
+        let value = lower_expr(self, &idx, inputs)?;
+        k.body.push(ir::Stmt::if_(
+            idx.clone().lt(n),
+            vec![ir::Stmt::store(
+                ir::Expr::param(inputs),
+                idx,
+                value,
+                ir::DType::F32,
+            )],
+        ));
+        Ok(k)
+    }
+
     /// 和 `lower_ptx` 相同，但对输入和中间子表达式做 CSE。
     pub fn lower_ptx_cse(&self, entry: &str, inputs: usize) -> Result<String> {
         self.lower_with_output(entry, inputs, Output::F32, true)
@@ -169,6 +208,30 @@ fn valid_ident(s: &str) -> bool {
         && chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
 }
 
+fn lower_expr(e: &ElementwiseExpr, idx: &ir::Expr, inputs: usize) -> Result<ir::Expr> {
+    match e {
+        ElementwiseExpr::Input(i) if *i < inputs => Ok(ir::Expr::load(
+            ir::Expr::param(*i),
+            idx.clone(),
+            ir::DType::F32,
+        )),
+        ElementwiseExpr::Input(i) => Err(Error::Invalid(format!(
+            "输入 index {i} 超出范围（inputs={inputs}）"
+        ))),
+        ElementwiseExpr::Const(v) => Ok(ir::Expr::f32(*v)),
+        ElementwiseExpr::Add(a, b) => {
+            Ok(lower_expr(a, idx, inputs)?.add(lower_expr(b, idx, inputs)?))
+        }
+        ElementwiseExpr::Sub(a, b) => {
+            Ok(lower_expr(a, idx, inputs)?.sub(lower_expr(b, idx, inputs)?))
+        }
+        ElementwiseExpr::Mul(a, b) => {
+            Ok(lower_expr(a, idx, inputs)?.mul(lower_expr(b, idx, inputs)?))
+        }
+        ElementwiseExpr::Relu(a) => Ok(lower_expr(a, idx, inputs)?.max(ir::Expr::f32(0.0))),
+    }
+}
+
 /// 结构 key，用于 CSE；常量按 bit pattern 区分，避免 NaN/±0 的 Eq 问题。
 fn expr_key(expr: &ElementwiseExpr) -> String {
     match expr {
@@ -209,11 +272,7 @@ impl Codegen {
     }
 
     fn emit(&mut self, expr: &ElementwiseExpr) -> Result<String> {
-        let key = if self.cse {
-            Some(expr_key(expr))
-        } else {
-            None
-        };
+        let key = if self.cse { Some(expr_key(expr)) } else { None };
         if let Some(k) = &key {
             if let Some(f) = self.cache.get(k) {
                 return Ok(f.clone());
@@ -233,12 +292,8 @@ impl Codegen {
             }
             ElementwiseExpr::Const(v) => {
                 let f = self.new_f();
-                writeln!(
-                    self.body,
-                    "    mov.f32 {f}, 0f{:08X};",
-                    v.to_bits()
-                )
-                .expect("写入 PTX const");
+                writeln!(self.body, "    mov.f32 {f}, 0f{:08X};", v.to_bits())
+                    .expect("写入 PTX const");
                 Ok(f)
             }
             ElementwiseExpr::Add(a, b) => {
@@ -286,9 +341,7 @@ impl Codegen {
         let input_rd: Vec<String> = (1..=self.inputs).map(|i| format!("%rd{i}")).collect();
         let rd_out = format!("%rd{}", self.inputs + 1);
         let rd_nptr = format!("%rd{}", self.inputs + 2);
-        let rd_decl: Vec<String> = (1..=self.inputs + 2)
-            .map(|i| format!("%rd{i}"))
-            .collect();
+        let rd_decl: Vec<String> = (1..=self.inputs + 2).map(|i| format!("%rd{i}")).collect();
 
         let mut prelude = String::new();
         for (i, rd) in input_rd.iter().enumerate() {
@@ -404,7 +457,9 @@ mod tests {
     #[test]
     fn invalid_entry_is_rejected() {
         let e = ElementwiseExpr::Input(0);
-        let err = e.lower_ptx("bad entry", 1).expect_err("非法 entry 必须拒绝");
+        let err = e
+            .lower_ptx("bad entry", 1)
+            .expect_err("非法 entry 必须拒绝");
         assert!(matches!(err, Error::Invalid(_)));
     }
 
