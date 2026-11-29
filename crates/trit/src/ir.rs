@@ -9,7 +9,7 @@
 //! 约束：
 //! - 参数全是 `u64` buffer 指针；
 //! - 支持 U32/I32/F32 标量、全局/共享内存、显式 `v4` load/store、
-//!   `and` / `popc` / `max` / 比较；
+//!   shared `v2` load、`and` / `popc` / `max` / 比较；
 //! - shared 只支持静态字节数组和 `bar.sync`，没有 swizzle / 动态分配；
 //! - 没有原子操作、函数调用；这些是下一层。
 
@@ -210,6 +210,12 @@ pub enum Stmt {
         names: [String; 4],
         dtype: DType,
     },
+    SharedVecLoad2 {
+        name: String,
+        index: Expr,
+        names: [String; 2],
+        dtype: DType,
+    },
     SharedVecStore {
         name: String,
         index: Expr,
@@ -299,6 +305,15 @@ impl Stmt {
     }
     pub fn shared_vec_load4(prefix: &str, name: &str, index: Expr, dtype: DType) -> Self {
         Stmt::SharedVecLoad {
+            name: name.to_string(),
+            index,
+            names: std::array::from_fn(|i| format!("{prefix}{i}")),
+            dtype,
+        }
+    }
+    /// 一次 64-bit shared load，结果写进 `prefix0..prefix1`；`index` 必须 2 对齐。
+    pub fn shared_vec_load2(prefix: &str, name: &str, index: Expr, dtype: DType) -> Self {
+        Stmt::SharedVecLoad2 {
             name: name.to_string(),
             index,
             names: std::array::from_fn(|i| format!("{prefix}{i}")),
@@ -665,6 +680,33 @@ impl Emitter {
                 self.line(format!(
                     "    ld.shared.{} {{{}}}, [{}];",
                     vec_suffix(*dtype)?,
+                    regs.join(", "),
+                    addr
+                ));
+            }
+            Stmt::SharedVecLoad2 {
+                name,
+                index,
+                names,
+                dtype,
+            } => {
+                let index = self.expect(index, DType::U32)?;
+                let addr = self.shared_addr(name, &index)?;
+                let mut regs = Vec::with_capacity(2);
+                for name in names {
+                    let reg = self.new_reg(*dtype);
+                    self.env.insert(
+                        name.clone(),
+                        Val {
+                            dtype: *dtype,
+                            reg: reg.clone(),
+                        },
+                    );
+                    regs.push(reg);
+                }
+                self.line(format!(
+                    "    ld.shared.{} {{{}}}, [{}];",
+                    vec_suffix2(*dtype)?,
                     regs.join(", "),
                     addr
                 ));
@@ -1094,5 +1136,14 @@ fn vec_suffix(dtype: DType) -> Result<&'static str> {
         DType::I32 => Ok("v4.u32"),
         DType::F32 => Ok("v4.f32"),
         _ => Err(Error::Invalid(format!("vector load/store 不支持类型 {dtype:?}"))),
+    }
+}
+
+fn vec_suffix2(dtype: DType) -> Result<&'static str> {
+    match dtype {
+        DType::U32 => Ok("v2.u32"),
+        DType::I32 => Ok("v2.u32"),
+        DType::F32 => Ok("v2.f32"),
+        _ => Err(Error::Invalid(format!("vector load2 不支持类型 {dtype:?}"))),
     }
 }

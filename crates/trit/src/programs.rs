@@ -793,6 +793,7 @@ pub fn conv2x_tiled_vec4(entry: &str, spec: Conv2xFusedSpec) -> Kernel {
     let ox0 = pxg.clone().shl(Expr::u32(2));
     k.body.push(Stmt::let_("ocl", ocl.clone()));
     k.body.push(Stmt::let_("py", py));
+    k.body.push(Stmt::let_("pxg", pxg.clone()));
     k.body.push(Stmt::let_("ox0", ox0.clone()));
     k.body.push(Stmt::let_(
         "oc",
@@ -803,51 +804,55 @@ pub fn conv2x_tiled_vec4(entry: &str, spec: Conv2xFusedSpec) -> Kernel {
             .push(Stmt::var(&format!("acc{j}"), DType::F32, Expr::f32(0.0)));
     }
 
-    let compute = {
+    let strip_body = {
         let c = Expr::var("c");
         let ky = Expr::var("ky");
-        let kx = Expr::var("kx");
         let ir = Expr::var("py")
             .add(ky.clone())
             .add(Expr::u32(1))
             .shr(Expr::u32(1));
-        let w_idx = Expr::var("ocl")
-            .mul(Expr::u32(per_oc as u32))
-            .add(c.clone().mul(Expr::u32(9)))
-            .add(ky.clone().mul(Expr::u32(3)))
-            .add(kx.clone());
+        let in_base = c
+            .clone()
+            .mul(Expr::u32(100))
+            .add(ir.mul(Expr::u32(10)))
+            .add(Expr::var("pxg").mul(Expr::u32(2)));
+
         let mut body = vec![
-            Stmt::let_(
-                "w_idx",
-                w_idx,
-            ),
-            Stmt::let_(
-                "wval",
-                Expr::shared_load("s_w", Expr::var("w_idx"), DType::F32),
+            Stmt::let_("in_base", in_base.clone()),
+            Stmt::shared_vec_load2("iv", "s_in", in_base.clone(), DType::F32),
+            Stmt::shared_vec_load2(
+                "iw",
+                "s_in",
+                in_base.add(Expr::u32(2)),
+                DType::F32,
             ),
         ];
-        for j in 0..4 {
-            let ic = Expr::var("ox0")
-                .add(Expr::u32(j))
-                .add(kx.clone())
-                .add(Expr::u32(1))
-                .shr(Expr::u32(1));
+
+        // kx 在 Rust 侧展开，这样条带下标是编译期常量，能直接选 iv0..3。
+        for kx in 0..3 {
+            let w_idx = Expr::var("ocl")
+                .mul(Expr::u32(per_oc as u32))
+                .add(c.clone().mul(Expr::u32(9)))
+                .add(ky.clone().mul(Expr::u32(3)))
+                .add(Expr::u32(kx as u32));
+            body.push(Stmt::let_("w_idx", w_idx));
             body.push(Stmt::let_(
-                &format!("in_idx{j}"),
-                c.clone()
-                    .mul(Expr::u32(100))
-                    .add(ir.clone().mul(Expr::u32(10)))
-                    .add(ic),
+                "wval",
+                Expr::shared_load("s_w", Expr::var("w_idx"), DType::F32),
             ));
-            body.push(Stmt::let_(
-                &format!("ival{j}"),
-                Expr::shared_load("s_in", Expr::var(&format!("in_idx{j}")), DType::F32),
-            ));
-            body.push(Stmt::assign(
-                &format!("acc{j}"),
-                Expr::var(&format!("acc{j}"))
-                    .add(Expr::var(&format!("ival{j}")).mul(Expr::var("wval"))),
-            ));
+            for j in 0..4 {
+                let off = ((j + kx + 1) >> 1) as usize;
+                let strip = if off < 2 {
+                    Expr::var(&format!("iv{off}"))
+                } else {
+                    Expr::var(&format!("iw{}", off - 2))
+                };
+                body.push(Stmt::assign(
+                    &format!("acc{j}"),
+                    Expr::var(&format!("acc{j}"))
+                        .add(strip.mul(Expr::var("wval"))),
+                ));
+            }
         }
         body
     };
@@ -860,7 +865,7 @@ pub fn conv2x_tiled_vec4(entry: &str, spec: Conv2xFusedSpec) -> Kernel {
             "ky",
             Expr::u32(0),
             Expr::u32(3),
-            vec![Stmt::for_("kx", Expr::u32(0), Expr::u32(3), compute)],
+            strip_body,
         )],
     ));
 

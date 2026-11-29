@@ -82,6 +82,7 @@ fn ir_conv2x_tiled_vec4_matches_cpu() {
         .to_ptx()
         .expect("IR -> PTX");
     assert!(ptx.contains("st.global.v4.f32"), "PTX 里应有 v4 store");
+    assert!(ptx.contains("ld.shared.v2.f32"), "PTX 里应有 v2 shared load");
 
     let dev = match CudaDevice::new() {
         Ok(d) => d,
