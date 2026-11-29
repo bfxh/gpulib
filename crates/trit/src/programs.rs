@@ -2,8 +2,10 @@
 //!
 //! 这里不是新的手写 PTX 模板：shared 分配、tile 搬运、barrier、warp 归约
 //! 全部由 `ir` 的公开 API 表达，再由 `Kernel::to_ptx()` lowering。目前有
-//! shared-tile 三值 GEMM 和 warp-per-row 三值 GEMV（各含 f32 epilogue）。
+//! shared-tile 三值 GEMM、warp-per-row 三值 GEMV（各含 f32 epilogue），
+//! 以及 naive 2x 上采样 3×3 conv（packed i8 权重 + affine/ReLU）。
 
+use crate::conv::Conv2xFusedSpec;
 use crate::ir::{DType, Expr, Kernel, Stmt};
 
 /// 三值 GEMM，16×16 输出块，K 按 32 word 分块搬进 shared。
@@ -262,6 +264,171 @@ fn gemv_impl(entry: &str, epilogue: bool) -> Kernel {
     ));
 
     k.body.push(Stmt::if_(row.lt(Expr::var("m")), inner));
+
+    k
+}
+
+/// naive 2x 上采样 3×3 conv + `max((acc*scale+bias)*ga+gb,0)`。
+///
+/// 一个线程算一个输出像素，直接读全局内存；packed i8 权重用 `bfe.s32`。
+/// binding 顺序：`inp,wgt,scale,bias,ga,gb,out`。
+/// 约束：`h/w` 为偶数、`cin % 4 == 0`、`cin*9` 能被 4 整除。
+pub fn conv2x_naive(entry: &str, spec: Conv2xFusedSpec) -> Kernel {
+    let mut k = Kernel::new(
+        entry,
+        &["inp", "wgt", "scale", "bias", "ga", "gb", "out"],
+        [256, 1, 1],
+    );
+
+    let ih = spec.h / 2;
+    let iw = spec.w / 2;
+    let words = spec.words();
+    let total = spec.cout * spec.h * spec.w;
+    let h = spec.h;
+    let w = spec.w;
+
+    let out_idx = Expr::block_x().mul(Expr::u32(256)).add(Expr::thread_x());
+    k.body.push(Stmt::let_("out_idx", out_idx.clone()));
+
+    let x = out_idx.clone().rem(Expr::u32(w as u32));
+    let flat = out_idx.clone().div(Expr::u32(w as u32));
+    let oc = flat.clone().div(Expr::u32(h as u32));
+    let oy = flat.rem(Expr::u32(h as u32));
+
+    k.body.push(Stmt::if_(
+        out_idx.clone().lt(Expr::u32(total as u32)),
+        vec![
+            Stmt::let_("x", x),
+            Stmt::let_("oc", oc.clone()),
+            Stmt::let_("oy", oy),
+            Stmt::var("acc", DType::F32, Expr::f32(0.0)),
+            Stmt::for_(
+                "c",
+                Expr::u32(0),
+                Expr::u32(spec.cin as u32),
+                vec![Stmt::for_(
+                    "ky",
+                    Expr::u32(0),
+                    Expr::u32(3),
+                    vec![Stmt::for_(
+                        "kx",
+                        Expr::u32(0),
+                        Expr::u32(3),
+                        vec![
+                            Stmt::let_(
+                                "tap",
+                                Expr::var("ky").mul(Expr::u32(3)).add(Expr::var("kx")),
+                            ),
+                            Stmt::let_(
+                                "k_index",
+                                Expr::var("c").mul(Expr::u32(9)).add(Expr::var("tap")),
+                            ),
+                            Stmt::let_("word", Expr::var("k_index").clone().div(Expr::u32(4))),
+                            Stmt::let_(
+                                "shift",
+                                Expr::var("k_index").rem(Expr::u32(4)).shl(Expr::u32(3)),
+                            ),
+                            Stmt::let_(
+                                "iy1",
+                                Expr::var("oy")
+                                    .add(Expr::var("ky"))
+                                    .add(Expr::u32(1))
+                                    .shr(Expr::u32(1)),
+                            ),
+                            Stmt::let_(
+                                "ix1",
+                                Expr::var("x")
+                                    .add(Expr::var("kx"))
+                                    .add(Expr::u32(1))
+                                    .shr(Expr::u32(1)),
+                            ),
+                            Stmt::if_(
+                                Expr::var("iy1").clone().ge(Expr::u32(1)),
+                                vec![Stmt::if_(
+                                    Expr::var("iy1").lt(Expr::u32((ih + 1) as u32)),
+                                    vec![Stmt::if_(
+                                        Expr::var("ix1").clone().ge(Expr::u32(1)),
+                                        vec![Stmt::if_(
+                                            Expr::var("ix1").lt(Expr::u32((iw + 1) as u32)),
+                                            vec![
+                                                Stmt::let_(
+                                                    "in_off",
+                                                    Expr::var("c")
+                                                        .mul(Expr::u32((ih * iw) as u32))
+                                                        .add(
+                                                            Expr::var("iy1")
+                                                                .sub(Expr::u32(1))
+                                                                .mul(Expr::u32(iw as u32)),
+                                                        )
+                                                        .add(Expr::var("ix1").sub(Expr::u32(1))),
+                                                ),
+                                                Stmt::let_(
+                                                    "w_off",
+                                                    Expr::var("oc")
+                                                        .mul(Expr::u32(words as u32))
+                                                        .add(Expr::var("word")),
+                                                ),
+                                                Stmt::let_(
+                                                    "value",
+                                                    Expr::load(
+                                                        Expr::param(0),
+                                                        Expr::var("in_off"),
+                                                        DType::F32,
+                                                    ),
+                                                ),
+                                                Stmt::let_(
+                                                    "weight",
+                                                    Expr::load(
+                                                        Expr::param(1),
+                                                        Expr::var("w_off"),
+                                                        DType::U32,
+                                                    )
+                                                    .bfe_s32(Expr::var("shift"), 8)
+                                                    .to_f32(),
+                                                ),
+                                                Stmt::assign(
+                                                    "acc",
+                                                    Expr::var("acc").add(
+                                                        Expr::var("value").mul(Expr::var("weight")),
+                                                    ),
+                                                ),
+                                            ],
+                                        )],
+                                    )],
+                                )],
+                            ),
+                        ],
+                    )],
+                )],
+            ),
+            Stmt::let_(
+                "scale",
+                Expr::load(Expr::param(2), Expr::var("oc"), DType::F32),
+            ),
+            Stmt::let_(
+                "bias",
+                Expr::load(Expr::param(3), Expr::var("oc"), DType::F32),
+            ),
+            Stmt::let_(
+                "ga",
+                Expr::load(Expr::param(4), Expr::var("oc"), DType::F32),
+            ),
+            Stmt::let_(
+                "gb",
+                Expr::load(Expr::param(5), Expr::var("oc"), DType::F32),
+            ),
+            Stmt::let_(
+                "out_value",
+                Expr::var("acc")
+                    .mul(Expr::var("scale"))
+                    .add(Expr::var("bias"))
+                    .mul(Expr::var("ga"))
+                    .add(Expr::var("gb"))
+                    .max(Expr::f32(0.0)),
+            ),
+            Stmt::store(Expr::param(6), out_idx, Expr::var("out_value"), DType::F32),
+        ],
+    ));
 
     k
 }

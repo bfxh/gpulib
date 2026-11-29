@@ -23,7 +23,7 @@
 | 层 | 类比 | 内容 | 状态 |
 |---|---|---|---|
 | L1 元素级融合 | TTIR 的子集 | `Add/Sub/Mul/Relu` 表达式树、q8、CSE；可先 lower 到 L2 SIMT IR | 已落地 |
-| L2 SIMT IR | 接近 LLVM/PTX 前端 | block/thread、循环（含步长）、if、全局/共享 load/store、静态 shared 数组、`barrier`、warp `shfl.down`、U32/I32/F32、`and`/`shr`/`shl`/`popc`/`max`/比较 | 已落地（shared + warp 最小版） |
+| L2 SIMT IR | 接近 LLVM/PTX 前端 | block/thread、循环（含步长）、if、全局/共享 load/store、静态 shared 数组、`barrier`、warp `shfl.down`、`bfe`、U32/I32/F32、`div`/`rem`/`and`/`shr`/`shl`/`popc`/`max`/比较 | 已落地（shared + warp + conv 最小版） |
 | L3 Tile IR | TritonGPU IR / TileLang | tile 值、blocked layout、layout conversion、swizzle、自动搬运 | **部分**：shared tile 已能由 IR 表达，layout 仍由调用方写 |
 | L4 图执行 | 运行时 | 多 op DAG、buffer 规划、epilogue 融合、Graph capture | 未做 |
 
@@ -37,6 +37,11 @@ L1 元素级融合也能接到 L2：`ElementwiseExpr::lower_ptx_via_ir()` 先递
 `ir::Expr` / `Stmt`，再由 `ir::Kernel::to_ptx()` 出 PTX。`tests/fusion_ir_cuda.rs`
 用 `(a+b+c)*c` 验证 4096 个 f32 与 CPU 一致，说明两层 IR 不是各自孤立的模板。
 q8 输出和 CSE 仍只在原有手写路径里，尚未迁到 SIMT IR。
+
+conv 也接了最小版本：`programs::conv2x_naive()` 用 `For` 遍历 `cin/ky/kx`、
+`div/rem` 从一维输出下标反解 `oc/oy/ox`、`bfe.s32` 解 packed i8 权重，
+再做 `max((acc*scale+bias)*ga+gb,0)`。`tests/ir_conv_cuda.rs` 用
+`4×4×8×8` 与 CPU 逐元素一致。它仍是 naive 全局读，没有 shared tile。
 
 ## L2 用法
 
@@ -109,6 +114,8 @@ k.body.push(Stmt::if_(lane.eq(Expr::u32(0)), vec![/* store */]));
   warp-per-row GEMV，67×4096 的 i32 与 f32 输出都与 CPU 一致（f32 容差 1e-3）；
 - `tests/fusion_ir_cuda.rs`：`ElementwiseExpr::lower_ptx_via_ir()` 把
   `(a+b+c)*c` 先降成 SIMT IR 再出 PTX，4096 个 f32 与 CPU 一致；
+- `tests/ir_conv_cuda.rs`：`programs::conv2x_naive()` 生成 packed i8 权重、
+  `cin/ky/kx` 循环和 affine/ReLU 的 naive conv，`4×4×8×8` 与 CPU 一致；
 - 这几条路径都由 `ir` 模块生成 PTX，不调用 `gemm.rs` / `fusion.rs` 的模板。
 
 ## 当前明确没做

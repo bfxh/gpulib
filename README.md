@@ -165,8 +165,9 @@ let ptx = expr.lower_ptx("fused_add3", 3)?;
 
 `crates/trit/src/ir.rs` 是更底层的通用 SIMT IR：显式 block/thread 映射、
 `for` / `for_step` / `if`、全局/共享 load/store、warp `shfl.down`、
-U32/I32/F32、`and` / `shr` / `shl` / `popc` / `max` / 比较，lowering 成一个
-PTX entry。它已经能生成任意 pointwise/reduction kernel：
+`bfe`、U32/I32/F32、`div` / `rem` / `and` / `shr` / `shl` / `popc` /
+`max` / 比较，lowering 成一个 PTX entry。它已经能生成任意
+pointwise/reduction kernel：
 `tests/ir_add_cuda.rs` 用 IR 生成 4096 元素 vector_add，
 `tests/ir_gemm_cuda.rs` 用 IR 生成 33×27×128 ternary GEMM（含 reduction 和
 边界判断），`tests/ir_shared_cuda.rs` 验证 shared store/barrier/load，
@@ -174,7 +175,9 @@ PTX entry。它已经能生成任意 pointwise/reduction kernel：
 16×16 输出块、K 按 32 word 分块的 shared GEMM（33×27×2048），
 `tests/ir_shared_gemm_epilogue_cuda.rs` 再接 f32 `scale/bias/ReLU` epilogue，
 `tests/ir_gemv_cuda.rs` 用 `programs::ternary_gemv` / `_epilogue` 生成
-warp-per-row GEMV（67×4096，i32 与 f32 两条），七条都与 CPU 一致。
+warp-per-row GEMV（67×4096，i32 与 f32 两条），
+`tests/ir_conv_cuda.rs` 用 `programs::conv2x_naive` 生成 packed i8 权重的
+naive 2x 3×3 conv（4×4×8×8），八条都与 CPU 一致。
 设计边界和下一步见 [`docs/IR.md`](docs/IR.md)。
 
 `crates/trit/src/gemv.rs` 是三值 GEMV：W/x 都是 pos/neg 双位平面，一个 warp

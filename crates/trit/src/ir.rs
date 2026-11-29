@@ -50,10 +50,13 @@ pub enum Expr {
     Add(Box<Expr>, Box<Expr>),
     Sub(Box<Expr>, Box<Expr>),
     Mul(Box<Expr>, Box<Expr>),
+    Div(Box<Expr>, Box<Expr>),
+    Rem(Box<Expr>, Box<Expr>),
     And(Box<Expr>, Box<Expr>),
     Shr(Box<Expr>, Box<Expr>),
     Shl(Box<Expr>, Box<Expr>),
     Popc(Box<Expr>),
+    BfeS32(Box<Expr>, Box<Expr>, u32),
     I32ToF32(Box<Expr>),
     ShflDown(Box<Expr>, Box<Expr>),
     Max(Box<Expr>, Box<Expr>),
@@ -113,6 +116,12 @@ impl Expr {
     pub fn mul(self, rhs: Expr) -> Self {
         Expr::Mul(Box::new(self), Box::new(rhs))
     }
+    pub fn div(self, rhs: Expr) -> Self {
+        Expr::Div(Box::new(self), Box::new(rhs))
+    }
+    pub fn rem(self, rhs: Expr) -> Self {
+        Expr::Rem(Box::new(self), Box::new(rhs))
+    }
     pub fn and(self, rhs: Expr) -> Self {
         Expr::And(Box::new(self), Box::new(rhs))
     }
@@ -130,6 +139,9 @@ impl Expr {
     }
     pub fn shfl_down(self, delta: Expr) -> Self {
         Expr::ShflDown(Box::new(self), Box::new(delta))
+    }
+    pub fn bfe_s32(self, offset: Expr, bits: u32) -> Self {
+        Expr::BfeS32(Box::new(self), Box::new(offset), bits)
     }
     pub fn max(self, rhs: Expr) -> Self {
         Expr::Max(Box::new(self), Box::new(rhs))
@@ -694,6 +706,8 @@ impl Emitter {
             Expr::Add(a, b) => self.binop(a, b, "add"),
             Expr::Sub(a, b) => self.binop(a, b, "sub"),
             Expr::Mul(a, b) => self.binop(a, b, "mul"),
+            Expr::Div(a, b) => self.binop(a, b, "div"),
+            Expr::Rem(a, b) => self.binop(a, b, "rem"),
             Expr::And(a, b) => {
                 let a = self.expect(a, DType::U32)?;
                 let b = self.expect(b, DType::U32)?;
@@ -728,6 +742,22 @@ impl Emitter {
                 let a = self.expect(a, DType::U32)?;
                 let out = self.new_s();
                 self.line(format!("    popc.b32 {out}, {};", a.reg));
+                Ok(Val {
+                    dtype: DType::I32,
+                    reg: out,
+                })
+            }
+            Expr::BfeS32(value, offset, bits) => {
+                let value = self.expect(value, DType::U32)?;
+                let offset = self.expect(offset, DType::U32)?;
+                if *bits == 0 || *bits > 32 {
+                    return Err(Error::Invalid(format!("bfe 位宽非法：{bits}")));
+                }
+                let out = self.new_s();
+                self.line(format!(
+                    "    bfe.s32 {out}, {}, {}, {bits};",
+                    value.reg, offset.reg
+                ));
                 Ok(Val {
                     dtype: DType::I32,
                     reg: out,
