@@ -614,9 +614,14 @@ q8 输出走 `lower_ptx_q8`（`cvt.rni.s32.f32` + clamp + `st.global.s8`），
 通用 SIMT IR（`crates/trit/src/ir.rs`）不再为单个 op 拼 PTX：
 `tests/ir_add_cuda.rs` 用 IR 生成 4096 元素 vector_add，
 `tests/ir_gemm_cuda.rs` 用 IR 生成 33×27×128 ternary GEMM（reduction +
-边界判断），两者都与 CPU 精确一致。IR 生成的是 global 等价版本，暂时
-没有 shared tile / layout inference，因此这轮不写它的性能数字；设计边界见
-`docs/IR.md`。
+边界判断），两者都与 CPU 精确一致。`ir` 现在也支持静态 shared 数组：
+`tests/ir_shared_cuda.rs` 验证 store/barrier/错位 load；
+`programs::ternary_gemm_shared` 用 IR 生成 16×16 输出块、K 按 32 word
+分块的 shared GEMM，`tests/ir_shared_gemm_cuda.rs` 在 33×27×2048 上与 CPU
+逐元素一致。IR 生成的是 global / shared 等价版本，还没有 tile-layout
+inference 和向量化；`bench_ir_shared_gemm` 已经写好，但本轮 GPU 被外部进程
+占满（`turbo.exe`，100% / 约 7.7 GiB），没有拿到可信的性能读数，因此这里
+仍然只记正确性，不写倍数。设计边界见 `docs/IR.md`。
 
 ### 三值 GEMV PTX
 

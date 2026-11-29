@@ -8,8 +8,9 @@
 //!
 //! 约束：
 //! - 参数全是 `u64` buffer 指针；
-//! - 只支持 U32/I32/F32 标量、全局内存、`and` / `popc` / `max` / 比较；
-//! - 没有 shared memory、原子操作、函数调用；这些是下一层。
+//! - 支持 U32/I32/F32 标量、全局/共享内存、`and` / `popc` / `max` / 比较；
+//! - shared 只支持静态字节数组和 `bar.sync`，没有 swizzle / 动态分配；
+//! - 没有原子操作、函数调用；这些是下一层。
 
 use gpulib_core::{Error, Result};
 use std::collections::HashMap;
@@ -41,10 +42,17 @@ pub enum Expr {
         index: Box<Expr>,
         dtype: DType,
     },
+    SharedLoad {
+        name: String,
+        index: Box<Expr>,
+        dtype: DType,
+    },
     Add(Box<Expr>, Box<Expr>),
     Sub(Box<Expr>, Box<Expr>),
     Mul(Box<Expr>, Box<Expr>),
     And(Box<Expr>, Box<Expr>),
+    Shr(Box<Expr>, Box<Expr>),
+    Shl(Box<Expr>, Box<Expr>),
     Popc(Box<Expr>),
     Max(Box<Expr>, Box<Expr>),
     Lt(Box<Expr>, Box<Expr>),
@@ -86,6 +94,13 @@ impl Expr {
             dtype,
         }
     }
+    pub fn shared_load(name: &str, index: Expr, dtype: DType) -> Self {
+        Expr::SharedLoad {
+            name: name.to_string(),
+            index: Box::new(index),
+            dtype,
+        }
+    }
     pub fn add(self, rhs: Expr) -> Self {
         Expr::Add(Box::new(self), Box::new(rhs))
     }
@@ -97,6 +112,12 @@ impl Expr {
     }
     pub fn and(self, rhs: Expr) -> Self {
         Expr::And(Box::new(self), Box::new(rhs))
+    }
+    pub fn shr(self, rhs: Expr) -> Self {
+        Expr::Shr(Box::new(self), Box::new(rhs))
+    }
+    pub fn shl(self, rhs: Expr) -> Self {
+        Expr::Shl(Box::new(self), Box::new(rhs))
     }
     pub fn popc(self) -> Self {
         Expr::Popc(Box::new(self))
@@ -129,6 +150,16 @@ pub enum Stmt {
     },
     Store {
         base: Expr,
+        index: Expr,
+        value: Expr,
+        dtype: DType,
+    },
+    Shared {
+        name: String,
+        bytes: usize,
+    },
+    SharedStore {
+        name: String,
         index: Expr,
         value: Expr,
         dtype: DType,
@@ -169,6 +200,20 @@ impl Stmt {
     pub fn store(base: Expr, index: Expr, value: Expr, dtype: DType) -> Self {
         Stmt::Store {
             base,
+            index,
+            value,
+            dtype,
+        }
+    }
+    pub fn shared(name: &str, bytes: usize) -> Self {
+        Stmt::Shared {
+            name: name.to_string(),
+            bytes,
+        }
+    }
+    pub fn shared_store(name: &str, index: Expr, value: Expr, dtype: DType) -> Self {
+        Stmt::SharedStore {
+            name: name.to_string(),
             index,
             value,
             dtype,
@@ -215,7 +260,8 @@ impl Kernel {
         if self.params.len() > 64 {
             return Err(Error::Invalid("IR 参数超过 64 个".into()));
         }
-        let mut em = Emitter::new(self.params.len());
+        let shared = collect_shared(&self.body)?;
+        let mut em = Emitter::new(self.params.len(), shared);
         em.emit_prologue();
         for stmt in &self.body {
             em.emit_stmt(stmt)?;
@@ -231,6 +277,37 @@ fn valid_ident(s: &str) -> bool {
         && chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
 }
 
+fn collect_shared(stmts: &[Stmt]) -> Result<HashMap<String, usize>> {
+    fn walk(stmts: &[Stmt], out: &mut HashMap<String, usize>) -> Result<()> {
+        for stmt in stmts {
+            match stmt {
+                Stmt::Shared { name, bytes } => {
+                    if !valid_ident(name) {
+                        return Err(Error::Invalid(format!(
+                            "shared 名非法：{name}（只允许字母/数字/下划线）"
+                        )));
+                    }
+                    if *bytes == 0 || bytes % 4 != 0 {
+                        return Err(Error::Invalid(format!(
+                            "shared {name} 的字节数必须是 4 的正倍数：{bytes}"
+                        )));
+                    }
+                    if out.insert(name.clone(), *bytes).is_some() {
+                        return Err(Error::Invalid(format!("shared 重复声明：{name}")));
+                    }
+                }
+                Stmt::For { body, .. } | Stmt::If { body, .. } => walk(body, out)?,
+                _ => {}
+            }
+        }
+        Ok(())
+    }
+
+    let mut out = HashMap::new();
+    walk(stmts, &mut out)?;
+    Ok(out)
+}
+
 #[derive(Clone, Debug)]
 struct Val {
     dtype: DType,
@@ -241,6 +318,8 @@ struct Emitter {
     params: usize,
     env: HashMap<String, Val>,
     body: String,
+    shared: HashMap<String, usize>,
+    shared_decls: String,
     next_r: usize,
     next_s: usize,
     next_f: usize,
@@ -250,11 +329,17 @@ struct Emitter {
 }
 
 impl Emitter {
-    fn new(params: usize) -> Self {
+    fn new(params: usize, shared: HashMap<String, usize>) -> Self {
+        let mut shared_decls = String::new();
+        for (name, bytes) in &shared {
+            shared_decls.push_str(&format!("    .shared .align 16 .b8 {name}[{bytes}];\n"));
+        }
         Self {
             params,
             env: HashMap::new(),
             body: String::new(),
+            shared,
+            shared_decls,
             next_r: 0,
             next_s: 0,
             next_f: 0,
@@ -289,6 +374,18 @@ impl Emitter {
         self.next_label
     }
 
+    fn shared_addr(&mut self, name: &str, index: &Val) -> Result<String> {
+        if !self.shared.contains_key(name) {
+            return Err(Error::Invalid(format!("未声明 shared：{name}")));
+        }
+        let off = self.new_rd();
+        let addr = self.new_rd();
+        self.line(format!("    mul.wide.u32 {off}, {}, 4;", index.reg));
+        self.line(format!("    mov.u64 {addr}, {name};"));
+        self.line(format!("    add.u64 {addr}, {addr}, {off};"));
+        Ok(addr)
+    }
+
     fn check_capacity(&self) -> Result<()> {
         if self.next_r > 512 || self.next_s > 512 || self.next_f > 512 || self.next_rd > 512 {
             return Err(Error::Invalid(
@@ -311,9 +408,7 @@ impl Emitter {
     fn emit_prologue(&mut self) {
         for i in 0..self.params {
             let rd = self.new_rd();
-            self.line(format!(
-                "    ld.param.u64 {rd}, [p{i}];"
-            ));
+            self.line(format!("    ld.param.u64 {rd}, [p{i}];"));
         }
     }
 
@@ -368,6 +463,25 @@ impl Emitter {
                     value.reg
                 ));
             }
+            Stmt::Shared { .. } => {
+                // 声明在 entry 头部统一生成；这里只做占位。
+            }
+            Stmt::SharedStore {
+                name,
+                index,
+                value,
+                dtype,
+            } => {
+                let index = self.expect(index, DType::U32)?;
+                let value = self.expect(value, *dtype)?;
+                let addr = self.shared_addr(name, &index)?;
+                self.line(format!(
+                    "    st.shared.{} [{}], {};",
+                    st_suffix(*dtype)?,
+                    addr,
+                    value.reg
+                ));
+            }
             Stmt::For {
                 var,
                 start,
@@ -382,10 +496,7 @@ impl Emitter {
                 self.line(format!("    mov.u32 {loop_reg}, {};", start.reg));
                 self.line(format!("L{head}:"));
                 let pred = self.new_p();
-                self.line(format!(
-                    "    setp.ge.u32 {pred}, {loop_reg}, {};",
-                    end.reg
-                ));
+                self.line(format!("    setp.ge.u32 {pred}, {loop_reg}, {};", end.reg));
                 self.line(format!("    @{pred} bra L{done};"));
                 self.env.insert(
                     var.clone(),
@@ -428,17 +539,26 @@ impl Emitter {
             Expr::U32(v) => {
                 let reg = self.new_r();
                 self.line(format!("    mov.u32 {reg}, {v};"));
-                Ok(Val { dtype: DType::U32, reg })
+                Ok(Val {
+                    dtype: DType::U32,
+                    reg,
+                })
             }
             Expr::I32(v) => {
                 let reg = self.new_s();
                 self.line(format!("    mov.s32 {reg}, {v};"));
-                Ok(Val { dtype: DType::I32, reg })
+                Ok(Val {
+                    dtype: DType::I32,
+                    reg,
+                })
             }
             Expr::F32(v) => {
                 let reg = self.new_f();
                 self.line(format!("    mov.f32 {reg}, 0f{:08X};", v.to_bits()));
-                Ok(Val { dtype: DType::F32, reg })
+                Ok(Val {
+                    dtype: DType::F32,
+                    reg,
+                })
             }
             Expr::Var(name) => self
                 .env
@@ -457,8 +577,12 @@ impl Emitter {
                     reg: format!("%rd{}", i + 1),
                 })
             }
-            Expr::BlockX | Expr::BlockY | Expr::BlockZ
-            | Expr::ThreadX | Expr::ThreadY | Expr::ThreadZ => {
+            Expr::BlockX
+            | Expr::BlockY
+            | Expr::BlockZ
+            | Expr::ThreadX
+            | Expr::ThreadY
+            | Expr::ThreadZ => {
                 let builtin = match e {
                     Expr::BlockX => "%ctaid.x",
                     Expr::BlockY => "%ctaid.y",
@@ -469,13 +593,12 @@ impl Emitter {
                 };
                 let reg = self.new_r();
                 self.line(format!("    mov.u32 {reg}, {builtin};"));
-                Ok(Val { dtype: DType::U32, reg })
+                Ok(Val {
+                    dtype: DType::U32,
+                    reg,
+                })
             }
-            Expr::Load {
-                base,
-                index,
-                dtype,
-            } => {
+            Expr::Load { base, index, dtype } => {
                 let base = self.expect(base, DType::U64)?;
                 let index = self.expect(index, DType::U32)?;
                 let addr = self.new_rd();
@@ -487,7 +610,24 @@ impl Emitter {
                     ld_suffix(*dtype)?,
                     addr
                 ));
-                Ok(Val { dtype: *dtype, reg: out })
+                Ok(Val {
+                    dtype: *dtype,
+                    reg: out,
+                })
+            }
+            Expr::SharedLoad { name, index, dtype } => {
+                let index = self.expect(index, DType::U32)?;
+                let addr = self.shared_addr(name, &index)?;
+                let out = self.new_reg(*dtype);
+                self.line(format!(
+                    "    ld.shared.{} {out}, [{}];",
+                    ld_suffix(*dtype)?,
+                    addr
+                ));
+                Ok(Val {
+                    dtype: *dtype,
+                    reg: out,
+                })
             }
             Expr::Add(a, b) => self.binop(a, b, "add"),
             Expr::Sub(a, b) => self.binop(a, b, "sub"),
@@ -497,20 +637,49 @@ impl Emitter {
                 let b = self.expect(b, DType::U32)?;
                 let out = self.new_r();
                 self.line(format!("    and.b32 {out}, {}, {};", a.reg, b.reg));
-                Ok(Val { dtype: DType::U32, reg: out })
+                Ok(Val {
+                    dtype: DType::U32,
+                    reg: out,
+                })
+            }
+            Expr::Shr(a, b) => {
+                let a = self.expect(a, DType::U32)?;
+                let b = self.expect(b, DType::U32)?;
+                let out = self.new_r();
+                self.line(format!("    shr.u32 {out}, {}, {};", a.reg, b.reg));
+                Ok(Val {
+                    dtype: DType::U32,
+                    reg: out,
+                })
+            }
+            Expr::Shl(a, b) => {
+                let a = self.expect(a, DType::U32)?;
+                let b = self.expect(b, DType::U32)?;
+                let out = self.new_r();
+                self.line(format!("    shl.b32 {out}, {}, {};", a.reg, b.reg));
+                Ok(Val {
+                    dtype: DType::U32,
+                    reg: out,
+                })
             }
             Expr::Popc(a) => {
                 let a = self.expect(a, DType::U32)?;
                 let out = self.new_s();
                 self.line(format!("    popc.b32 {out}, {};", a.reg));
-                Ok(Val { dtype: DType::I32, reg: out })
+                Ok(Val {
+                    dtype: DType::I32,
+                    reg: out,
+                })
             }
             Expr::Max(a, b) => {
                 let a = self.expect(a, DType::F32)?;
                 let b = self.expect(b, DType::F32)?;
                 let out = self.new_f();
                 self.line(format!("    max.f32 {out}, {}, {};", a.reg, b.reg));
-                Ok(Val { dtype: DType::F32, reg: out })
+                Ok(Val {
+                    dtype: DType::F32,
+                    reg: out,
+                })
             }
             Expr::Lt(a, b) => self.cmp(a, b, "lt"),
             Expr::Ge(a, b) => self.cmp(a, b, "ge"),
@@ -527,12 +696,7 @@ impl Emitter {
             DType::F32 => "f32",
             DType::I32 => "s32",
             DType::U32 => "u32",
-            _ => {
-                return Err(Error::Invalid(format!(
-                    "{op} 不支持类型 {:?}",
-                    a.dtype
-                )))
-            }
+            _ => return Err(Error::Invalid(format!("{op} 不支持类型 {:?}", a.dtype))),
         };
         let out = self.new_reg(a.dtype);
         let instruction = if op == "mul" && a.dtype != DType::F32 {
@@ -540,10 +704,7 @@ impl Emitter {
         } else {
             format!("{op}.{suffix}")
         };
-        self.line(format!(
-            "    {instruction} {out}, {}, {};",
-            a.reg, b.reg
-        ));
+        self.line(format!("    {instruction} {out}, {}, {};", a.reg, b.reg));
         Ok(Val {
             dtype: a.dtype,
             reg: out,
@@ -560,12 +721,7 @@ impl Emitter {
             DType::F32 => "f32",
             DType::I32 => "s32",
             DType::U32 => "u32",
-            _ => {
-                return Err(Error::Invalid(format!(
-                    "cmp 不支持类型 {:?}",
-                    a.dtype
-                )))
-            }
+            _ => return Err(Error::Invalid(format!("cmp 不支持类型 {:?}", a.dtype))),
         };
         let out = self.new_p();
         self.line(format!(
@@ -612,8 +768,8 @@ impl Emitter {
     .reg .s32 %s<512>;\n\
     .reg .u64 %rd<512>;\n\
     .reg .f32 %f<512>;\n\
-{}    ret;\n}}\n",
-            self.body
+{}    {}ret;\n}}\n",
+            self.shared_decls, self.body
         )
     }
 }

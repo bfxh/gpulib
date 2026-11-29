@@ -23,12 +23,13 @@
 | 层 | 类比 | 内容 | 状态 |
 |---|---|---|---|
 | L1 元素级融合 | TTIR 的子集 | `Add/Sub/Mul/Relu` 表达式树、q8、CSE | 已落地 |
-| L2 SIMT IR | 接近 LLVM/PTX 前端 | block/thread、循环、if、全局 load/store、U32/I32/F32、`and`/`popc`/`max`/比较 | **本文件新增** |
-| L3 Tile IR | TritonGPU IR / TileLang | tile 值、blocked layout、shared tile、`barrier`、layout conversion | 未做 |
+| L2 SIMT IR | 接近 LLVM/PTX 前端 | block/thread、循环、if、全局/共享 load/store、静态 shared 数组、`barrier`、U32/I32/F32、`and`/`shr`/`shl`/`popc`/`max`/比较 | 已落地（shared 最小版） |
+| L3 Tile IR | TritonGPU IR / TileLang | tile 值、blocked layout、layout conversion、swizzle、自动搬运 | **部分**：shared tile 已能由 IR 表达，layout 仍由调用方写 |
 | L4 图执行 | 运行时 | 多 op DAG、buffer 规划、epilogue 融合、Graph capture | 未做 |
 
 L2 不是“通用张量编译器”的终点，但它让后续的 L3 有地方落：shared tile
-只是在 IR 里加 `shared` buffer 和 `barrier`，不需要再写一套字符串模板。
+已经可以只在 IR 里写 `Stmt::shared` / `SharedStore` / `Barrier` / `SharedLoad`，
+`programs::ternary_gemm_shared` 就是这么生成 shared GEMM 的，没有新的字符串模板。
 
 ## L2 用法
 
@@ -54,29 +55,50 @@ let ptx = k.to_ptx()?;
 - `Kernel::workgroup` 是给 `gpulib-core::Kernel` 的元数据，IR 本身只生成 entry；
 - `to_ptx()` 做类型检查、虚拟寄存器上限检查，超过 512 个直接报 `Invalid`。
 
+shared 的最小用法：
+
+```rust
+k.body.push(Stmt::shared("tile", 16 * 33 * 4));
+k.body.push(Stmt::shared_store("tile", idx.clone(), v, DType::U32));
+k.body.push(Stmt::Barrier);
+let v = Expr::shared_load("tile", idx, DType::U32);
+```
+
+- shared 数组是静态字节数，必须是 4 的倍数；名字必须是合法标识符；
+- `SharedLoad` / `SharedStore` 的 index 也是元素下标，字节偏移由后端生成；
+- `Stmt::Barrier` 生成 `bar.sync 0`；
+- 没有 swizzle、动态 shared 分配和自动 bank-conflict 处理。
+
 ## 已验证
 
 - `tests/ir_add_cuda.rs`：IR 生成 vector_add，4096 个 f32 与 CPU 一致；
 - `tests/ir_gemm_cuda.rs`：IR 生成 ternary GEMM，33×27×128（m/n 非 16 倍数）
   与 CPU 精确一致，覆盖 `for` reduction、`popc`、双重边界判断；
-- 两条路径都由 `ir` 模块生成 PTX，不调用 `gemm.rs` / `fusion.rs` 的模板。
+- `tests/ir_shared_cuda.rs`：IR 声明 shared、256 线程写入、`barrier`、错位读回，
+  256 个 u32 与 CPU 一致；
+- `tests/ir_shared_gemm_cuda.rs`：`programs::ternary_gemm_shared` 生成
+  16×16 输出块、K 按 32 word 分块的 shared GEMM，33×27×2048（两个 chunk）
+  与 CPU 逐元素精确一致；
+- 这几条路径都由 `ir` 模块生成 PTX，不调用 `gemm.rs` / `fusion.rs` 的模板。
 
 ## 当前明确没做
 
 - 没有 tile 值 / layout inference：`row = block_y*16+thread_y` 仍由调用方写；
-- 没有 shared memory 分配：`Barrier` 语句已经留了，但 `alloc_shared` /
-  `ld.shared` / `st.shared` 还没进 IR；
-- 没有 vectorized load/store、swizzle、bank conflict 处理；
-- 没有 tensor core / MMA / TMA；
+  shared tile 的搬运循环、33 word 跨步也由 `programs` 手写；
+- shared 只有静态数组、`ld.shared` / `st.shared` / `bar.sync`；没有 swizzle、
+  bank-conflict 消除、动态 shared 分配、异步 copy / cp.async；
+- 没有 vectorized load/store、tensor core / MMA / TMA；
 - 没有自动 schedule / autotune；
 - 没有和 MLIR 互操作；如果以后要接，建议把 L2/L3 导出成 MLIR，而不是
   自己实现 LLVM 后端。
 
 ## 下一步优先级
 
-1. **L3 tile IR**：`TileValue` + `BlockedLayout` + `SharedTile`，先把现有
-   shared GEMM 用 IR 重写，保证输出与 `gemm.rs` 一致；
-2. **shared 内存 IR**：`alloc_shared` / `barrier` / `ld.shared` / `st.shared`，
-   替换 `conv.rs` 的字符串模板；
-3. **L4 图执行**：`TritGraph` 做 buffer 规划和 epilogue 融合；
-4. **外部 baseline**：在这之前先加 cuBLAS 对照，否则只知道自己比自己快。
+1. **L3 layout inference**：把 `programs::ternary_gemm_shared` 里手写的
+   `row/col`、shared 偏移、搬运循环收进 `BlockedLayout` / `SharedTile` 推导；
+2. **向量化 shared/global 访问**：`ld.shared.v2/v4`、`st.global.v4`，先把
+   GEMM 的 shared 版打到接近手写 `lower_ptx_shared`；
+3. **用 IR 重写 conv**：conv 的输入 tile + 权重 tile 比 GEMM 更能验证
+   layout / 边界处理；
+4. **L4 图执行**：`TritGraph` 做 buffer 规划和 epilogue 融合；
+5. **外部 baseline**：在这之前先加 cuBLAS 对照，否则只知道自己比自己快。
