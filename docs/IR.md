@@ -84,6 +84,22 @@ let v = Expr::shared_load("tile", idx, DType::U32);
 - `Stmt::Barrier` 生成 `bar.sync 0`；
 - 没有 swizzle、动态 shared 分配和自动 bank-conflict 处理。
 
+显式 128-bit 向量访问：
+
+```rust
+k.body.push(Stmt::vec_load4("a", Expr::param(0), idx.clone(), DType::F32));
+k.body.push(Stmt::vec_load4("b", Expr::param(1), idx.clone(), DType::F32));
+let sum = std::array::from_fn(|i| {
+    Expr::var(&format!("a{i}")).add(Expr::var(&format!("b{i}")))
+});
+k.body.push(Stmt::vec_store4(Expr::param(2), idx, sum, DType::F32));
+```
+
+- `vec_load4` / `vec_store4` 生成 `ld.global.v4.*` / `st.global.v4.*`，
+  `shared_vec_load4` / `shared_vec_store4` 生成 shared 版本；
+- `index` 仍是元素下标，必须 4 对齐（16 B）；
+- 支持 U32/I32/F32；没有 v2，也没有自动把标量循环向量化。
+
 warp 级：
 
 ```rust
@@ -121,6 +137,8 @@ k.body.push(Stmt::if_(lane.eq(Expr::u32(0)), vec![/* store */]));
   `cin/ky/kx` 循环和 affine/ReLU 的 naive conv，`4×4×8×8` 与 CPU 一致；
 - `tests/ir_conv_tiled_cuda.rs`：`programs::conv2x_tiled()` 用 shared 输入 tile
   + shared 权重 + `barrier` 生成 16×16 输出 tile，`4×4×16×16` 与 CPU 一致；
+- `tests/ir_vec_cuda.rs`：手写 IR 用 `vec_load4` / `vec_store4` 生成
+  `ld.global.v4.f32` / `st.global.v4.f32` 的 vector_add，4096 个 f32 与 CPU 一致；
 - 这几条路径都由 `ir` 模块生成 PTX，不调用 `gemm.rs` / `fusion.rs` 的模板。
 
 ## 当前明确没做
@@ -130,7 +148,8 @@ k.body.push(Stmt::if_(lane.eq(Expr::u32(0)), vec![/* store */]));
 - shared 只有静态数组、`ld.shared` / `st.shared` / `bar.sync`；没有 swizzle、
   bank-conflict 消除、动态 shared 分配、异步 copy / cp.async；
 - warp 只有 `shfl.down`；没有 `shfl.bfly`、`vote`、`ballot`、`match`；
-- 没有 vectorized load/store、tensor core / MMA / TMA；
+- 有显式 `v4` 全局/shared load/store，但 `programs` 还没用上，也没有自动向量化；
+- 没有 tensor core / MMA / TMA；
 - 没有自动 schedule / autotune；
 - 没有和 MLIR 互操作；如果以后要接，建议把 L2/L3 导出成 MLIR，而不是
   自己实现 LLVM 后端。
@@ -139,8 +158,8 @@ k.body.push(Stmt::if_(lane.eq(Expr::u32(0)), vec![/* store */]));
 
 1. **L3 layout inference**：把 `programs::ternary_gemm_shared` 里手写的
    `row/col`、shared 偏移、搬运循环收进 `BlockedLayout` / `SharedTile` 推导；
-2. **向量化 shared/global 访问**：`ld.shared.v2/v4`、`st.global.v4`，先把
-   GEMM 的 shared 版打到接近手写 `lower_ptx_shared`；
+2. **向量化 shared/global 访问**：IR 已有显式 `v4` load/store，下一步把它用到
+   GEMM/conv 的搬运和写回，先把 IR shared GEMM 打到接近手写 `lower_ptx_shared`；
 3. **用 IR 重写 conv**：conv 的输入 tile + 权重 tile 比 GEMM 更能验证
    layout / 边界处理；
 4. **GEMV 多行/block**：现在仍是 warp-per-row、launch-bound，IR 已能表达

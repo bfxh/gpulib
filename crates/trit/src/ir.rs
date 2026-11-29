@@ -8,7 +8,8 @@
 //!
 //! 约束：
 //! - 参数全是 `u64` buffer 指针；
-//! - 支持 U32/I32/F32 标量、全局/共享内存、`and` / `popc` / `max` / 比较；
+//! - 支持 U32/I32/F32 标量、全局/共享内存、显式 `v4` load/store、
+//!   `and` / `popc` / `max` / 比较；
 //! - shared 只支持静态字节数组和 `bar.sync`，没有 swizzle / 动态分配；
 //! - 没有原子操作、函数调用；这些是下一层。
 
@@ -191,6 +192,30 @@ pub enum Stmt {
         value: Expr,
         dtype: DType,
     },
+    VecLoad {
+        names: [String; 4],
+        base: Expr,
+        index: Expr,
+        dtype: DType,
+    },
+    VecStore {
+        base: Expr,
+        index: Expr,
+        values: [Expr; 4],
+        dtype: DType,
+    },
+    SharedVecLoad {
+        name: String,
+        index: Expr,
+        names: [String; 4],
+        dtype: DType,
+    },
+    SharedVecStore {
+        name: String,
+        index: Expr,
+        values: [Expr; 4],
+        dtype: DType,
+    },
     For {
         var: String,
         start: Expr,
@@ -250,6 +275,41 @@ impl Stmt {
             name: name.to_string(),
             index,
             value,
+            dtype,
+        }
+    }
+    /// 一次 128-bit 全局 load，结果写进 `prefix0..prefix3` 四个变量。
+    /// `index` 是元素下标，必须 4 对齐。
+    pub fn vec_load4(prefix: &str, base: Expr, index: Expr, dtype: DType) -> Self {
+        Stmt::VecLoad {
+            names: std::array::from_fn(|i| format!("{prefix}{i}")),
+            base,
+            index,
+            dtype,
+        }
+    }
+    /// 一次 128-bit 全局 store，`values` 必须同 dtype。
+    pub fn vec_store4(base: Expr, index: Expr, values: [Expr; 4], dtype: DType) -> Self {
+        Stmt::VecStore {
+            base,
+            index,
+            values,
+            dtype,
+        }
+    }
+    pub fn shared_vec_load4(prefix: &str, name: &str, index: Expr, dtype: DType) -> Self {
+        Stmt::SharedVecLoad {
+            name: name.to_string(),
+            index,
+            names: std::array::from_fn(|i| format!("{prefix}{i}")),
+            dtype,
+        }
+    }
+    pub fn shared_vec_store4(name: &str, index: Expr, values: [Expr; 4], dtype: DType) -> Self {
+        Stmt::SharedVecStore {
+            name: name.to_string(),
+            index,
+            values,
             dtype,
         }
     }
@@ -431,6 +491,13 @@ impl Emitter {
         Ok(addr)
     }
 
+    fn global_addr(&mut self, base: &Val, index: &Val) -> String {
+        let addr = self.new_rd();
+        self.line(format!("    mul.wide.u32 {addr}, {}, 4;", index.reg));
+        self.line(format!("    add.u64 {addr}, {}, {addr};", base.reg));
+        addr
+    }
+
     fn check_capacity(&self) -> Result<()> {
         if self.next_r > 512 || self.next_s > 512 || self.next_f > 512 || self.next_rd > 512 {
             return Err(Error::Invalid(
@@ -525,6 +592,100 @@ impl Emitter {
                     st_suffix(*dtype)?,
                     addr,
                     value.reg
+                ));
+            }
+            Stmt::VecLoad {
+                names,
+                base,
+                index,
+                dtype,
+            } => {
+                let base = self.expect(base, DType::U64)?;
+                let index = self.expect(index, DType::U32)?;
+                let addr = self.global_addr(&base, &index);
+                let mut regs = Vec::with_capacity(4);
+                for name in names {
+                    let reg = self.new_reg(*dtype);
+                    self.env.insert(
+                        name.clone(),
+                        Val {
+                            dtype: *dtype,
+                            reg: reg.clone(),
+                        },
+                    );
+                    regs.push(reg);
+                }
+                self.line(format!(
+                    "    ld.global.{} {{{}}}, [{}];",
+                    vec_suffix(*dtype)?,
+                    regs.join(", "),
+                    addr
+                ));
+            }
+            Stmt::VecStore {
+                base,
+                index,
+                values,
+                dtype,
+            } => {
+                let base = self.expect(base, DType::U64)?;
+                let index = self.expect(index, DType::U32)?;
+                let addr = self.global_addr(&base, &index);
+                let mut regs = Vec::with_capacity(4);
+                for value in values {
+                    regs.push(self.expect(value, *dtype)?.reg);
+                }
+                self.line(format!(
+                    "    st.global.{} [{}], {{{}}};",
+                    vec_suffix(*dtype)?,
+                    addr,
+                    regs.join(", ")
+                ));
+            }
+            Stmt::SharedVecLoad {
+                name,
+                index,
+                names,
+                dtype,
+            } => {
+                let index = self.expect(index, DType::U32)?;
+                let addr = self.shared_addr(name, &index)?;
+                let mut regs = Vec::with_capacity(4);
+                for name in names {
+                    let reg = self.new_reg(*dtype);
+                    self.env.insert(
+                        name.clone(),
+                        Val {
+                            dtype: *dtype,
+                            reg: reg.clone(),
+                        },
+                    );
+                    regs.push(reg);
+                }
+                self.line(format!(
+                    "    ld.shared.{} {{{}}}, [{}];",
+                    vec_suffix(*dtype)?,
+                    regs.join(", "),
+                    addr
+                ));
+            }
+            Stmt::SharedVecStore {
+                name,
+                index,
+                values,
+                dtype,
+            } => {
+                let index = self.expect(index, DType::U32)?;
+                let addr = self.shared_addr(name, &index)?;
+                let mut regs = Vec::with_capacity(4);
+                for value in values {
+                    regs.push(self.expect(value, *dtype)?.reg);
+                }
+                self.line(format!(
+                    "    st.shared.{} [{}], {{{}}};",
+                    vec_suffix(*dtype)?,
+                    addr,
+                    regs.join(", ")
                 ));
             }
             Stmt::For {
@@ -924,5 +1085,14 @@ fn st_suffix(dtype: DType) -> Result<&'static str> {
         DType::I32 => Ok("u32"),
         DType::F32 => Ok("f32"),
         _ => Err(Error::Invalid(format!("Store 不支持类型 {dtype:?}"))),
+    }
+}
+
+fn vec_suffix(dtype: DType) -> Result<&'static str> {
+    match dtype {
+        DType::U32 => Ok("v4.u32"),
+        DType::I32 => Ok("v4.u32"),
+        DType::F32 => Ok("v4.f32"),
+        _ => Err(Error::Invalid(format!("vector load/store 不支持类型 {dtype:?}"))),
     }
 }
