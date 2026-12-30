@@ -1,10 +1,18 @@
-# gpulib
+# gpulib · Rust GPU 计算库
 
-自研的跨平台 GPU **计算**库——替代 wgpu 的探索。compute-only，薄抽象层 + 多原生后端。
+把一批数据送到显卡，运行计算内核，再读回结果。`gpulib` 封装了这些步骤，可以用来做向量运算、卷积和三值权重推理。这个仓库版本提供的是计算接口，窗口和画面呈现不在这套接口里。
 
-> 目前：Vulkan 可用；**NVIDIA CUDA 真后端已落地**（CUDA driver API + PTX + stream/event，
-> 双 CUDA stream 实测 2.00×）；Metal / CANN / HIP 是独立骨架。后端矩阵见
-> [`docs/BACKENDS.md`](docs/BACKENDS.md)。
+[运行示例](#快速开始) · [库 API](#库-api) · [后端支持情况](docs/BACKENDS.md)
+
+## 先看你的设备
+
+| 环境 | 建议先试 | 能确认什么 |
+| --- | --- | --- |
+| 有 Vulkan 计算驱动 | 查询设备能力，再跑集成测试 | 设备是否可用、计算结果与 CPU 参考是否一致 |
+| NVIDIA CUDA | 先跑 PTX `vector_add`，再比较单流和双流 | 驱动能否执行内核，以及这份负载能否重叠执行 |
+| Metal、CANN、HIP | 查看后端矩阵 | 这些后端目前是框架，不能据此认定能运行上述示例 |
+
+后端负责把命令交给驱动，计算内核决定每个线程做什么。双 CUDA 流曾在特定测试中测到 2.00×，不代表换一份负载也会翻倍。下面的三值测试用的是 Vulkan，比较对象是 int8。
 
 ## 三进制：核心结果
 
